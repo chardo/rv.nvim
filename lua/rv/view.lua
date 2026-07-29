@@ -144,6 +144,19 @@ function M.render_comments(session)
 	end
 end
 
+---Shorten a directory path to fit `max` display cells: first pathshorten
+---("lua/rv" -> "l/r"), then hard-truncate from the left with a leading "…".
+local function shorten_dir(dir, max)
+	if dir == "" or #dir <= max then
+		return dir
+	end
+	local short = vim.fn.pathshorten(dir)
+	if #short <= max then
+		return short
+	end
+	return "…" .. short:sub(#short - max + 2)
+end
+
 local function render_panel(session)
 	local buf = session.panel_buf
 	if not (buf and vim.api.nvim_buf_is_valid(buf)) then
@@ -160,16 +173,23 @@ local function render_panel(session)
 	local status_char = {
 		modified = "M", added = "A", deleted = "D", renamed = "R", binary = "B", mode = "T",
 	}
+	-- filename first (emphasized), dimmed directory after it
 	session.panel_file_rows = {} -- panel line -> file_idx
+	local dims = {} -- panel line -> dim suffix text
 	for fi, f in ipairs(session.files) do
-		local name
+		local path = diff.display_path(f)
+		local name = vim.fn.fnamemodify(path, ":t")
+		local dir = vim.fn.fnamemodify(path, ":h")
+		dir = dir == "." and "" or dir
+		local avail = math.max(8, M.opts.panel_width - #name - 8)
+		local dim = shorten_dir(dir, avail)
 		if f.status == "renamed" and f.old_path ~= f.new_path then
-			name = ("%s → %s"):format(f.old_path, f.new_path)
-		else
-			name = diff.display_path(f)
+			local was = shorten_dir(f.old_path, math.max(8, avail - #dim - 3))
+			dim = dim ~= "" and (dim .. "  ← " .. was) or ("← " .. was)
 		end
 		table.insert(lines, (" %s  %s"):format(status_char[f.status] or "?", name))
 		session.panel_file_rows[#lines] = fi
+		dims[#lines] = dim
 	end
 	write_buffer(buf, lines)
 
@@ -185,6 +205,12 @@ local function render_panel(session)
 			hl_group = status_hl[ch] or "Normal",
 			priority = 20,
 		})
+		if dims[lnum] and dims[lnum] ~= "" then
+			vim.api.nvim_buf_set_extmark(buf, ns_struct, lnum - 1, 0, {
+				virt_text = { { dims[lnum], "NonText" } },
+				virt_text_pos = "eol",
+			})
+		end
 	end
 end
 
@@ -407,7 +433,7 @@ local HELP = {
 	"",
 	"  <leader>re  export comments to clipboard",
 	"  <leader>rc  list comments",
-	"  <leader>rR  resume review",
+	"  <leader>rR  toggle between review and editor",
 	"",
 	"Everything else is stock vim — search, marks,",
 	"motions, and your own maps all work as usual.",
@@ -479,6 +505,10 @@ local function configure_diff_window(win)
 	o.scrolloff = 3
 	o.list = false
 	o.spell = false
+	-- pin the buffer: :bnext & friends can't swap the diff out of this window
+	pcall(function()
+		o.winfixbuf = true
+	end)
 end
 
 local function configure_panel_window(win)
@@ -490,6 +520,9 @@ local function configure_panel_window(win)
 	o.wrap = false
 	o.winfixwidth = true
 	o.spell = false
+	pcall(function()
+		o.winfixbuf = true
+	end)
 end
 
 ---Create buffers + tabpage for a fresh session.
@@ -521,6 +554,7 @@ end
 ---Open (or re-open) the tabpage showing the session's buffers.
 ---@param session RvSession
 function M.attach(session)
+	session.return_tab = vim.api.nvim_get_current_tabpage()
 	vim.cmd("tabnew")
 	session.tab = vim.api.nvim_get_current_tabpage()
 
@@ -562,6 +596,9 @@ function M.close()
 			end
 			if session.diff_win and vim.api.nvim_win_is_valid(session.diff_win) then
 				vim.api.nvim_set_current_win(session.diff_win)
+				pcall(function()
+					vim.wo[session.diff_win].winfixbuf = false
+				end)
 				vim.cmd("enew")
 			end
 		end
@@ -587,6 +624,10 @@ end
 ---@param session RvSession
 function M.reattach(session)
 	if M.is_open(session) then
+		local cur = vim.api.nvim_get_current_tabpage()
+		if cur ~= session.tab then
+			session.return_tab = cur
+		end
 		vim.api.nvim_set_current_tabpage(session.tab)
 		vim.api.nvim_set_current_win(session.diff_win)
 		return

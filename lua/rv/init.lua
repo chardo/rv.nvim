@@ -171,11 +171,26 @@ function M.pick()
 	})
 end
 
----Resume: live session -> reattach; else load draft for this repo+branch.
+---Resume / toggle: from outside the review, jump to it (reattaching or
+---rebuilding from a draft as needed); from inside it, jump back to the tab
+---you came from.
 function M.resume()
 	local view = require("rv.view")
 	local comments = require("rv.comments")
 	local session = state.get()
+	if session and view.is_open(session)
+		and vim.api.nvim_get_current_tabpage() == session.tab then
+		-- already looking at the review: toggle back to where we came from
+		local ret = session.return_tab
+		if ret and ret ~= session.tab and vim.api.nvim_tabpage_is_valid(ret) then
+			vim.api.nvim_set_current_tabpage(ret)
+		elseif #vim.api.nvim_list_tabpages() > 1 then
+			vim.cmd("tabprevious")
+		else
+			notify("review is the only tab — q closes it")
+		end
+		return
+	end
 	if session then
 		if view.reattach(session) ~= false then
 			return
@@ -347,7 +362,7 @@ function M.setup(opts)
 			vim.keymap.set("n", lhs, rhs, { silent = true, desc = desc })
 		end
 		kmap("<leader>rr", M.pick, "Review: open (pick diff)")
-		kmap("<leader>rR", M.resume, "Review: resume")
+		kmap("<leader>rR", M.resume, "Review: toggle / resume")
 		kmap("<leader>re", M.export, "Review: export comments to clipboard")
 		kmap("<leader>rc", M.list_comments, "Review: list comments")
 	end

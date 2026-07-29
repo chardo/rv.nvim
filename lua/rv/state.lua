@@ -10,6 +10,7 @@ local M = {}
 ---@field comments table<string, RvComment>
 ---@field order string[] comment ids in display order (rebuilt on render)
 ---@field tab integer|nil
+---@field return_tab integer|nil tab to bounce back to on toggle
 ---@field diff_buf integer|nil
 ---@field diff_win integer|nil
 ---@field panel_buf integer|nil

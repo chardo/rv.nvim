@@ -40,7 +40,7 @@ Optional which-key group:
 | Key | Action |
 |---|---|
 | `<leader>rr` | Open a review (pick the diff to review) |
-| `<leader>rR` | Resume the last review (instant if live, from draft otherwise) |
+| `<leader>rR` | Toggle between the review and your editor (resumes from draft if needed) |
 | `<leader>re` | Export all comments to the clipboard as markdown |
 | `<leader>rc` | List comments (jump with `<CR>`, delete with `dd`) |
 
@@ -72,6 +72,11 @@ anything here anyway:
 | `g?` | Help |
 
 File panel: `<CR>` jumps to the file in the diff, `q` closes the panel.
+Filenames are shown first with the (shortened) directory dimmed after them.
+
+The review lives in its own tabpage with pinned buffers (`winfixbuf`), so
+`:bnext`/`<S-l>` can't swap the diff away. `<leader>rR` bounces you between
+the review and the tab you came from — treat it as a review toggle.
 
 In the comment editor: `<C-s>` saves, `<Esc>` (normal mode) cancels.
 Saving an empty body deletes the comment.

@@ -75,11 +75,23 @@ check(md:find("```lua", 1, true) ~= nil, "lua fence present")
 vim.fn.setreg("+", md)
 check(vim.fn.getreg("+") == md, "clipboard register set")
 
--- 4. close + resume (live) ---------------------------------------------------
+-- 4. close + resume (live) + toggle -------------------------------------------
 view.close()
 check(not view.is_open(s), "review closed")
 require("rv").resume()
 check(view.is_open(s), "resume reattaches live session")
+check(vim.api.nvim_get_current_tabpage() == s.tab, "resume lands in review tab")
+-- toggle: rR from inside the review returns to the previous tab
+require("rv").resume()
+check(vim.api.nvim_get_current_tabpage() ~= s.tab, "toggle returns to editor tab")
+check(view.is_open(s), "review stays open after toggle away")
+-- toggle again: back into the review
+require("rv").resume()
+check(vim.api.nvim_get_current_tabpage() == s.tab, "toggle jumps back into review")
+-- winfixbuf pins the diff buffer against :bnext
+local pinned = pcall(vim.cmd, "bnext")
+check(not pinned or vim.api.nvim_win_get_buf(s.diff_win) == s.diff_buf,
+	"diff buffer pinned against :bnext")
 view.close()
 
 -- 5. draft persistence: simulate cold resume ---------------------------------
