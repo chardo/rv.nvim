@@ -162,6 +162,13 @@ local before = state.get()
 require("rv").open({ "not-a-ref-xyz" })
 check(state.get() == before, "bad ref leaves session untouched")
 
+-- 7. discard --------------------------------------------------------------
+local s5 = state.get()
+check(s5 ~= nil and comments.count(s5) > 0, "comments exist before discard")
+require("rv").discard({ force = true })
+check(comments.count(s5) == 0, "discard clears live session comments")
+check(comments.load(s5.root, s5.branch) == nil, "discard deletes the draft file")
+
 check(count_unnamed_listed() <= 1, "no stray [No Name] buffers after repeated opens")
 
 io.write(("\n%d failure(s)\n"):format(failures))

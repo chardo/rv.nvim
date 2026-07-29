@@ -43,6 +43,7 @@ Optional which-key group:
 | `<leader>rR` | Toggle between the review and your editor (resumes from draft if needed) |
 | `<leader>re` | Export all comments to the clipboard as markdown |
 | `<leader>rc` | List comments (jump with `<CR>`, delete with `dd`) |
+| `<leader>rd` | Discard all comments for this repo + branch (confirms first) |
 
 Or `:Rv [refspec]` directly:
 
@@ -107,7 +108,10 @@ is re-anchored:
 Comments persist to
 `~/.local/state/nvim/rv/<repo>/<branch>.json` on every change — one
 draft per repo + branch. `<leader>rR` restores them (re-anchored against
-the current diff) even after restarting Neovim.
+the current diff) even after restarting Neovim. Comments follow the
+branch, not the refspec — opening a different range on the same branch
+re-anchors the same comments. `<leader>rd` / `:RvDiscard` wipes them
+(with confirmation) when a review cycle is done.
 
 ## Config (defaults)
 

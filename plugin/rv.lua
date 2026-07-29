@@ -38,3 +38,7 @@ end, { desc = "rv: export comments to clipboard as markdown" })
 vim.api.nvim_create_user_command("RvComments", function()
 	require("rv").list_comments()
 end, { desc = "rv: list review comments" })
+
+vim.api.nvim_create_user_command("RvDiscard", function()
+	require("rv").discard()
+end, { desc = "rv: discard all comments for this repo+branch" })

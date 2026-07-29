@@ -302,6 +302,55 @@ function M.list_comments()
 	})
 end
 
+---Discard all comments for the current review (or this repo+branch's
+---draft when no review is open). Asks for confirmation unless
+---opts.force is set.
+---@param opts { force: boolean }|nil
+function M.discard(opts)
+	local comments = require("rv.comments")
+	local view = require("rv.view")
+	local session = state.get()
+
+	local root, branch, n
+	if session then
+		root, branch = session.root, session.branch
+		n = comments.count(session)
+	else
+		root = repo_root()
+		if not root then
+			return
+		end
+		branch = require("rv.git").branch(root)
+		local draft = comments.load(root, branch)
+		n = draft and #draft.comments or 0
+	end
+	if n == 0 then
+		notify("no comments to discard for " .. branch)
+		return
+	end
+
+	if not (opts and opts.force) then
+		local choice = vim.fn.confirm(
+			("Discard %d comment%s for %s?"):format(n, n == 1 and "" or "s", branch),
+			"&Discard\n&Cancel", 2
+		)
+		if choice ~= 1 then
+			return
+		end
+	end
+
+	comments.delete_draft(root, branch)
+	if session then
+		for id in pairs(session.comments) do
+			session.comments[id] = nil
+		end
+		if view.is_open(session) then
+			view.render_comments(session)
+		end
+	end
+	notify(("discarded %d comment%s"):format(n, n == 1 and "" or "s"))
+end
+
 -- ---------------------------------------------------------------------------
 -- Setup
 -- ---------------------------------------------------------------------------
@@ -365,6 +414,7 @@ function M.setup(opts)
 		kmap("<leader>rR", M.resume, "Review: toggle / resume")
 		kmap("<leader>re", M.export, "Review: export comments to clipboard")
 		kmap("<leader>rc", M.list_comments, "Review: list comments")
+		kmap("<leader>rd", M.discard, "Review: discard all comments")
 	end
 end
 

@@ -201,6 +201,7 @@ local function render_panel(session)
 		" c       comment line",
 		" " .. leader .. "re     export",
 		" " .. leader .. "rc     list comments",
+		" " .. leader .. "rd     discard comments",
 		" " .. leader .. "rR     toggle review",
 		" q       close · g? help",
 	}
@@ -453,6 +454,7 @@ local HELP = {
 	"",
 	"  <leader>re  export comments to clipboard",
 	"  <leader>rc  list comments",
+	"  <leader>rd  discard all comments",
 	"  <leader>rR  toggle between review and editor",
 	"",
 	"Everything else is stock vim — search, marks,",
