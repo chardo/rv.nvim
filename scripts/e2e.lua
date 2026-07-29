@@ -75,6 +75,18 @@ check(md:find("```lua", 1, true) ~= nil, "lua fence present")
 vim.fn.setreg("+", md)
 check(vim.fn.getreg("+") == md, "clipboard register set")
 
+-- no stray [No Name] buffers from opening the review
+local function count_unnamed_listed()
+	local n = 0
+	for _, b in ipairs(vim.api.nvim_list_bufs()) do
+		if vim.bo[b].buflisted and vim.api.nvim_buf_get_name(b) == "" then
+			n = n + 1
+		end
+	end
+	return n
+end
+check(count_unnamed_listed() <= 1, "no stray [No Name] buffers after open")
+
 -- 4. close + resume (live) + toggle -------------------------------------------
 view.close()
 check(not view.is_open(s), "review closed")
@@ -149,6 +161,8 @@ check(s4 and #s4.files == 1 and s4.files[1].new_path == "docs.md", "--cached sho
 local before = state.get()
 require("rv").open({ "not-a-ref-xyz" })
 check(state.get() == before, "bad ref leaves session untouched")
+
+check(count_unnamed_listed() <= 1, "no stray [No Name] buffers after repeated opens")
 
 io.write(("\n%d failure(s)\n"):format(failures))
 if failures > 0 then

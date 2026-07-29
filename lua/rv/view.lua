@@ -578,8 +578,17 @@ function M.attach(session)
 	vim.cmd("tabnew")
 	session.tab = vim.api.nvim_get_current_tabpage()
 
+	-- tabnew spawns an empty [No Name] buffer; drop it once the diff
+	-- buffer replaces it so it doesn't linger in the buffer list
+	local tabnew_buf = vim.api.nvim_get_current_buf()
 	local dwin = vim.api.nvim_get_current_win()
 	vim.api.nvim_win_set_buf(dwin, session.diff_buf)
+	if tabnew_buf ~= session.diff_buf
+		and vim.api.nvim_buf_is_valid(tabnew_buf)
+		and vim.api.nvim_buf_get_name(tabnew_buf) == ""
+		and not vim.bo[tabnew_buf].modified then
+		pcall(vim.api.nvim_buf_delete, tabnew_buf, {})
+	end
 	configure_diff_window(dwin)
 	session.diff_win = dwin
 
