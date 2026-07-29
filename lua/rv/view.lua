@@ -191,6 +191,24 @@ local function render_panel(session)
 		session.panel_file_rows[#lines] = fi
 		dims[#lines] = dim
 	end
+
+	-- key legend at the bottom of the panel
+	local leader = vim.g.mapleader == " " and "␣" or (vim.g.mapleader or "\\")
+	local legend_start = #lines + 1
+	local legend = {
+		"",
+		" ── keys ──────────────",
+		" c       comment line",
+		" V + c   comment range",
+		" dc      delete comment",
+		" ]c [c   comments",
+		" ]f [f   files",
+		" " .. leader .. "re     export",
+		" " .. leader .. "rc     list comments",
+		" " .. leader .. "rR     toggle review",
+		" q       close · g? help",
+	}
+	vim.list_extend(lines, legend)
 	write_buffer(buf, lines)
 
 	vim.api.nvim_buf_clear_namespace(buf, ns_struct, 0, -1)
@@ -211,6 +229,12 @@ local function render_panel(session)
 				virt_text_pos = "eol",
 			})
 		end
+	end
+	for lnum = legend_start, #lines do
+		vim.api.nvim_buf_set_extmark(buf, ns_struct, lnum - 1, 0, {
+			line_hl_group = "NonText",
+			priority = 10,
+		})
 	end
 end
 
