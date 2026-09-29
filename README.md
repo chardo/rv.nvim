@@ -94,7 +94,9 @@ Commands: `:Rv [base]`, `:RvStatus`, `:RvExport`, `:RvDiscard[!]`.
 - **Deletions** — a `╶─ 3 lines deleted ───` virtual line where code was
   removed. `<leader>ri` on it (or on a changed line) expands the original
   lines inline, with the base file's treesitter highlighting.
-- **Comments** — a sign on each commented line plus an end-of-line hint.
+- **Comments** — a `✎` sign on the first commented line (`┆` down the
+  rest of a range) plus an end-of-line hint pill. Colors come from
+  `DiagnosticHint` so they don't blend in with gitsigns' add/change bars.
   Warning-colored signs mean rv had to re-find the code (moved) or
   couldn't (lost its line).
 
@@ -160,6 +162,9 @@ require("rv").setup({
 	anchor = { min_ratio = 0.6 },
 	gitsigns = true,             -- sync gitsigns' base with the session
 	max_ts_lines = 20000,        -- no treesitter for larger base files
+	hint_pos = "auto",           -- comment hints: end of line when it fits,
+	                             -- else pinned right (visible with 'nowrap');
+	                             -- or "eol" / "right_align"
 })
 ```
 

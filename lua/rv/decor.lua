@@ -17,9 +17,14 @@ M.ns = {
 }
 
 M.opts = {
-	sign = "▎",
+	sign = "✎", -- first line of a comment
+	sign_cont = "┆", -- rest of a multi-line range
 	sign_priority = 20,
 	hint_width = 60,
+	-- "auto": end of line when it fits in the window, else pinned to the
+	-- right edge (drawn over the code) so it's never scrolled off-screen
+	-- with 'nowrap'. Or force "eol" / "right_align".
+	hint_pos = "auto",
 	body_width = 80,
 }
 
@@ -172,6 +177,22 @@ local function wrap(text, width)
 	return out
 end
 
+---Where to put a comment's hint on line `lnum` (see opts.hint_pos).
+local function hint_pos(buf, lnum, text)
+	if M.opts.hint_pos ~= "auto" then
+		return M.opts.hint_pos
+	end
+	local win = vim.fn.bufwinid(buf)
+	if win == -1 or vim.wo[win].wrap then
+		return "eol"
+	end
+	local info = vim.fn.getwininfo(win)[1]
+	local avail = info.width - info.textoff
+	local line = vim.api.nvim_buf_get_lines(buf, lnum - 1, lnum, false)[1] or ""
+	local used = vim.fn.strdisplaywidth(line) + 1 + vim.fn.strdisplaywidth(text)
+	return used <= avail and "eol" or "right_align"
+end
+
 ---Redraw comment signs, hints and (optionally) bodies for a buffer.
 ---@param B RvBuf
 ---@param list RvComment[] comments on this buffer's file
@@ -186,16 +207,17 @@ function M.draw_notes(B, list, show_bodies)
 		local sign_hl = c.status == "ok" and "RvCommentSign" or "RvCommentSignMoved"
 		for l = ls, le do
 			vim.api.nvim_buf_set_extmark(buf, M.ns.notes, l - 1, 0, {
-				sign_text = M.opts.sign,
+				sign_text = l == ls and M.opts.sign or M.opts.sign_cont,
 				sign_hl_group = sign_hl,
 				priority = M.opts.sign_priority,
 			})
 		end
 		local first = vim.split(c.body, "\n", { plain = true })[1] or ""
 		local flag = c.status == "orphaned" and " (lost its line)" or (c.status == "moved" and " (moved)" or "")
+		local text = " ✎ " .. truncate(first, M.opts.hint_width) .. flag .. " "
 		local opts = {
-			virt_text = { { "  ✎ " .. truncate(first, M.opts.hint_width) .. flag, "RvCommentHint" } },
-			virt_text_pos = "eol",
+			virt_text = { { text, "RvCommentHint" } },
+			virt_text_pos = hint_pos(buf, ls, text),
 		}
 		if show_bodies then
 			local vl = {}

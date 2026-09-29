@@ -18,6 +18,7 @@ M.opts = {
 	anchor = { min_ratio = 0.6 },
 	gitsigns = true, -- point gitsigns at the review base while a session runs
 	max_ts_lines = 20000, -- skip treesitter on base files longer than this
+	hint_pos = "auto", -- "auto" | "eol" | "right_align" (comment hints)
 }
 
 local function notify(msg, level)
@@ -35,9 +36,9 @@ local function define_highlights()
 	hl(0, "RvDeleteMarker", { link = "Removed", default = true })
 	hl(0, "RvDeletedLine", { link = "DiffDelete", default = true })
 	hl(0, "RvAddedLine", { link = "DiffAdd", default = true })
-	hl(0, "RvCommentSign", { link = "DiagnosticInfo", default = true })
+	hl(0, "RvCommentSign", { link = "DiagnosticHint", default = true })
 	hl(0, "RvCommentSignMoved", { link = "DiagnosticWarn", default = true })
-	hl(0, "RvCommentHint", { link = "Comment", default = true })
+	hl(0, "RvCommentHint", { link = "DiagnosticVirtualTextHint", default = true })
 	hl(0, "RvCommentBody", { link = "Comment", default = true })
 	hl(0, "RvSeen", { link = "Added", default = true })
 end
@@ -651,6 +652,7 @@ function M.setup(opts)
 	require("rv.render").opts.context = M.opts.export.context
 	require("rv.render").opts.max_snippet_lines = M.opts.export.max_snippet_lines
 	require("rv.hl").opts.max_lines = M.opts.max_ts_lines
+	decor.opts.hint_pos = M.opts.hint_pos
 
 	session.on_attach = M.opts.keymaps and buffer_keymaps or nil
 	session.on_detach = M.opts.keymaps and clear_buffer_keymaps or nil
@@ -702,6 +704,15 @@ function M.setup(opts)
 			session.refresh(S, S.bufs[ev.buf])
 			session.refresh_files(S)
 			pcall(vim.cmd.redrawstatus)
+		end
+	end)
+	-- hint placement depends on window width (hint_pos = "auto")
+	au({ "WinResized", "VimResized", "BufWinEnter" }, function()
+		local S = session.current
+		if S then
+			for _, B in pairs(S.bufs) do
+				decor.draw_notes(B, comments.for_file(S.comments, B.path), S.show_bodies)
+			end
 		end
 	end)
 	au("FocusGained", function()
