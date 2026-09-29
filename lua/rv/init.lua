@@ -34,6 +34,53 @@ end
 -- Opening a review
 -- ---------------------------------------------------------------------------
 
+---Synthesize RvFiles for untracked worktree files so they appear in the
+---review alongside the real diff. Binary files get a "binary" status;
+---empty files get an "added" status with no hunks; everything else is
+---one hunk covering the whole file. Returns {} for non-worktree refspecs.
+---@param root string
+---@param touches_worktree boolean
+---@return RvFile[]
+local function collect_untracked_files(root, touches_worktree)
+	if not touches_worktree then
+		return {}
+	end
+	local git = require("rv.git")
+	local diff = require("rv.diff")
+	local untracked = git.untracked(root)
+	if #untracked == 0 then
+		return {}
+	end
+	local files = {}
+	for _, path in ipairs(untracked) do
+		local lines, noeol, is_binary = git.read_worktree_file(root, path)
+		if is_binary then
+			table.insert(files, {
+				old_path = nil,
+				new_path = path,
+				status = "binary",
+				additions = 0,
+				deletions = 0,
+				hunks = {},
+			})
+		elseif lines == nil then
+			-- read error: skip silently
+		elseif #lines == 0 then
+			table.insert(files, {
+				old_path = nil,
+				new_path = path,
+				status = "added",
+				additions = 0,
+				deletions = 0,
+				hunks = {},
+			})
+		else
+			table.insert(files, diff.synthetic_added(path, lines, noeol))
+		end
+	end
+	return files
+end
+
 ---@param refspec RvRefspec
 ---@param root string
 local function open_session(root, refspec)
@@ -45,10 +92,6 @@ local function open_session(root, refspec)
 	local text, err = git.diff(root, git.diff_argv(refspec, M.opts.context_lines))
 	if text == nil then
 		notify(err or "git diff failed", vim.log.levels.ERROR)
-		return
-	end
-	if text == "" then
-		notify("no changes for `" .. refspec.label .. "`")
 		return
 	end
 
@@ -63,6 +106,16 @@ local function open_session(root, refspec)
 	end
 
 	local files = diff.parse(text)
+	local untracked = collect_untracked_files(root, refspec.touches_worktree)
+	if #untracked > 0 then
+		vim.list_extend(files, untracked)
+	end
+
+	if #files == 0 then
+		notify("no changes for `" .. refspec.label .. "`")
+		return
+	end
+
 	local session = {
 		root = root,
 		branch = git.branch(root),
@@ -86,17 +139,6 @@ local function open_session(root, refspec)
 	state.set(session)
 	view.open_ui(session)
 	view.render(session)
-
-	if refspec.touches_worktree then
-		local untracked = git.untracked(root)
-		if #untracked > 0 then
-			local shown = table.concat(vim.list_slice(untracked, 1, 5), ", ")
-			if #untracked > 5 then
-				shown = shown .. (", … (%d total)"):format(#untracked)
-			end
-			notify("untracked files not shown: " .. shown, vim.log.levels.WARN)
-		end
-	end
 end
 
 local function repo_root()
@@ -225,6 +267,10 @@ function M.refresh()
 		return
 	end
 	session.files = diff.parse(text)
+	local untracked = collect_untracked_files(session.root, session.refspec.touches_worktree)
+	if #untracked > 0 then
+		vim.list_extend(session.files, untracked)
+	end
 	session.rows = diff.flatten(session.files)
 	comments.remap_all(session)
 	if view.is_open(session) then

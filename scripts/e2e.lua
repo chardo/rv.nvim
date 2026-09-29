@@ -115,7 +115,7 @@ check(s2 ~= nil and s2 ~= s, "cold resume rebuilds session from draft")
 check(s2 and comments.count(s2) == 2, "draft comments restored")
 check(s2 and s2.refspec.label == "HEAD~1..HEAD", "draft refspec restored")
 
--- 6. worktree diff + untracked warning + remap-on-refresh ---------------------
+-- 6. worktree diff + untracked files + remap-on-refresh ---------------------
 -- wipe the draft so restored comments don't collide with the ones we add here
 comments.delete_draft(s2.root, s2.branch)
 for id in pairs(s2.comments) do
@@ -124,18 +124,39 @@ end
 require("rv").open({})
 local s3 = state.get()
 check(s3 and s3.refspec.touches_worktree, "worktree refspec")
-check(s3 and #s3.files == 1, "unstaged diff shows a.lua only")
+-- a.lua (unstaged mod) + new.lua (untracked -> synthetic added)
+check(s3 and #s3.files == 2, "worktree diff shows a.lua + untracked new.lua")
+local s3paths = {}
+for _, f in ipairs(s3 and s3.files or {}) do
+	s3paths[f.new_path or f.old_path] = f.status
+end
+check(s3paths["a.lua"] == "modified", "a.lua modified in worktree diff")
+check(s3paths["new.lua"] == "added", "new.lua shown as added (untracked)")
+-- new.lua has a commentable add row
+local new_lua_add
+for r, row in ipairs(s3 and s3.rows or {}) do
+	if row.kind == "add" and s3.files[row.file_idx].new_path == "new.lua" then
+		new_lua_add = r
+		break
+	end
+end
+check(new_lua_add ~= nil, "new.lua has an add row")
+-- comment on the untracked file works end-to-end
+view.comment_on_rows(new_lua_add, new_lua_add)
+ui.__debug_save("note on untracked file")
+check(comments.count(s3) == 1, "comment added on untracked file")
 
 -- comment on the unstaged change, then mutate the file and refresh
 local t2
 for r, row in ipairs(s3.rows) do
-	if row.kind == "add" then
+	if row.kind == "add" and s3.files[row.file_idx].new_path == "a.lua" then
 		t2 = r
 		break
 	end
 end
 view.comment_on_rows(t2, t2)
 ui.__debug_save("unstaged change comment")
+check(comments.count(s3) == 2, "comment added on unstaged a.lua")
 -- shift the hunk down by prepending lines to a.lua
 local f = io.open(box .. "/a.lua", "r")
 local content = f:read("*a")
@@ -144,6 +165,15 @@ f = io.open(box .. "/a.lua", "w")
 f:write("-- pad 1\n-- pad 2\n-- pad 3\n" .. content)
 f:close()
 require("rv").refresh()
+-- untracked file survives refresh
+local still_has_new = false
+for _, fl in ipairs(s3.files) do
+	if fl.new_path == "new.lua" then
+		still_has_new = true
+		break
+	end
+end
+check(still_has_new, "untracked new.lua survives refresh")
 local c3
 for _, c in pairs(s3.comments) do
 	if c.body == "unstaged change comment" then

@@ -198,6 +198,43 @@ function M.parse(text)
 	return files
 end
 
+---Build a synthetic "added" RvFile from raw content lines (e.g. an
+---untracked file). One hunk covers the whole file; every line is an
+---add line numbered from 1.
+---@param path string repo-relative path
+---@param lines string[] content lines (no trailing newline markers)
+---@param noeol boolean true if the file has no final newline
+---@return RvFile
+function M.synthetic_added(path, lines, noeol)
+	local diff_lines = {}
+	for i, line in ipairs(lines) do
+		local dl = { kind = "add", new_lineno = i, text = line }
+		if i == #lines and noeol then
+			dl.noeol = true
+		end
+		table.insert(diff_lines, dl)
+	end
+	local hunks = {}
+	if #lines > 0 then
+		hunks[1] = {
+			old_start = 0,
+			old_count = 0,
+			new_start = 1,
+			new_count = #lines,
+			section = "",
+			lines = diff_lines,
+		}
+	end
+	return {
+		old_path = nil,
+		new_path = path,
+		status = "added",
+		additions = #lines,
+		deletions = 0,
+		hunks = hunks,
+	}
+end
+
 ---Display path for a file (new side preferred).
 ---@param file RvFile
 ---@return string
@@ -232,6 +269,8 @@ function M.flatten(files)
 			table.insert(rows, { kind = "note", file_idx = fi, marker = "", text = "  (binary file)" })
 		elseif file.status == "mode" then
 			table.insert(rows, { kind = "note", file_idx = fi, marker = "", text = "  (mode change only)" })
+		elseif #file.hunks == 0 and file.status == "added" then
+			table.insert(rows, { kind = "note", file_idx = fi, marker = "", text = "  (empty file)" })
 		end
 		for hi, hunk in ipairs(file.hunks) do
 			local header = ("@@ -%d,%d +%d,%d @@"):format(

@@ -206,6 +206,68 @@ do
 end
 
 -- ---------------------------------------------------------------------------
+-- synthetic_added (untracked files)
+-- ---------------------------------------------------------------------------
+
+do
+	local f = diff.synthetic_added("new/untracked.lua", { "local x = 1", "return x" }, false)
+	eq(f.status, "added", "synth: status added")
+	eq(f.new_path, "new/untracked.lua", "synth: new_path")
+	eq(f.old_path, nil, "synth: old_path nil")
+	eq(f.additions, 2, "synth: additions count")
+	eq(f.deletions, 0, "synth: no deletions")
+	eq(#f.hunks, 1, "synth: one hunk")
+	local h = f.hunks[1]
+	eq(h.old_start, 0, "synth: hunk old_start")
+	eq(h.old_count, 0, "synth: hunk old_count")
+	eq(h.new_start, 1, "synth: hunk new_start")
+	eq(h.new_count, 2, "synth: hunk new_count")
+	eq(#h.lines, 2, "synth: two diff lines")
+	eq(h.lines[1].kind, "add", "synth: line1 add")
+	eq(h.lines[1].new_lineno, 1, "synth: line1 new_lineno")
+	eq(h.lines[1].text, "local x = 1", "synth: line1 text")
+	eq(h.lines[2].new_lineno, 2, "synth: line2 new_lineno")
+	eq(h.lines[2].noeol, nil, "synth: noeol false -> nil on last line")
+end
+
+do
+	local f = diff.synthetic_added("noeol.txt", { "only line" }, true)
+	eq(f.hunks[1].lines[1].noeol, true, "synth: noeol flag set on last line")
+end
+
+do
+	-- empty file: 0 hunks, renders as a header + "(empty file)" note
+	local f = diff.synthetic_added("empty.txt", {}, false)
+	eq(#f.hunks, 0, "synth: empty file has no hunks")
+	eq(f.additions, 0, "synth: empty file 0 additions")
+	local rows = diff.flatten({ f })
+	eq(#rows, 2, "synth: empty file -> header + note")
+	eq(rows[1].kind, "file-header", "synth: empty file header row")
+	eq(rows[2].kind, "note", "synth: empty file note row")
+	check(rows[2].text:find("empty"), "synth: empty file note text")
+end
+
+do
+	-- flatten + render + commentable: synthetic added file behaves like a real one
+	local f = diff.synthetic_added("u.lua", { "a = 1", "b = 2" }, false)
+	local rows = diff.flatten({ f })
+	-- 1 file-header + 1 hunk-header + 2 add rows
+	eq(#rows, 4, "synth: flatten row count")
+	eq(rows[1].kind, "file-header", "synth: flatten file-header")
+	eq(rows[2].kind, "hunk-header", "synth: flatten hunk-header")
+	eq(rows[3].kind, "add", "synth: flatten add row 1")
+	eq(rows[4].kind, "add", "synth: flatten add row 2")
+	eq(diff.render_line(rows[3]), "+ a = 1", "synth: render add line")
+	check(diff.is_commentable(rows[3]), "synth: add row is commentable")
+
+	-- resolve_span on the synthetic adds -> new side, lines 1-2
+	local a = assert(diff.resolve_span(rows, 3, 4))
+	eq(a.side, "new", "synth: span resolves to new side")
+	eq(a.line_start, 1, "synth: span line_start")
+	eq(a.line_end, 2, "synth: span line_end")
+end
+
+-- ---------------------------------------------------------------------------
 -- resolve_span
 -- ---------------------------------------------------------------------------
 

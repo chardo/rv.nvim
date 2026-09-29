@@ -161,6 +161,33 @@ function M.untracked(root)
 	return vim.split(trimmed(res), "\n", { plain = true })
 end
 
+---Read a worktree file for synthetic diffing (e.g. untracked files).
+---Returns lines (no trailing newline markers), noeol (file has no final
+---newline), is_binary. `lines` is nil for binary files or read errors;
+---`is_binary` distinguishes the two.
+---@param root string
+---@param path string repo-relative path
+---@return string[]|nil lines, boolean noeol, boolean is_binary
+function M.read_worktree_file(root, path)
+	local full = root .. "/" .. path
+	local fd = io.open(full, "rb")
+	if not fd then
+		return nil, false, false
+	end
+	local raw = fd:read("*a")
+	fd:close()
+	if raw:find("\0", 1, true) then
+		return nil, false, true
+	end
+	local noeol = #raw > 0 and not raw:match("\n$")
+	local lines = vim.split(raw, "\n", { plain = true })
+	-- raw ending in "\n" yields a trailing "" element; drop it.
+	if #lines > 0 and lines[#lines] == "" and not noeol then
+		table.remove(lines)
+	end
+	return lines, noeol, false
+end
+
 ---Completion candidates for :Rv.
 ---@return string[]
 function M.complete_refs()

@@ -134,15 +134,19 @@ Highlight groups (all overridable): `RvFileHeader`, `RvHunkHeader`,
 
 ## Known limitations (v1)
 
-- Untracked files can't appear in `git diff` — rv warns and lists them.
 - Deleted lines get diff coloring but no treesitter tokens.
 - One draft per repo + branch (the refspec is stored inside it).
 - Treesitter runs per hunk, so tokens spanning hunk gaps may be slightly
   off — cosmetic only.
 
+Untracked files are included as synthetic "added" entries when the
+review touches the worktree (e.g. `:Rv`, `:Rv HEAD`). Binary and empty
+untracked files get a header with a `(binary file)` / `(empty file)`
+note instead of a hunk.
+
 Roadmap: side-by-side view (the renderer is isolated behind
-`diff.flatten` for exactly this), synthetic hunks for untracked files,
-old-side treesitter, telescope backend for the comment list.
+`diff.flatten` for exactly this), old-side treesitter, telescope backend
+for the comment list.
 
 ## Development
 
