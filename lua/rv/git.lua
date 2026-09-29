@@ -80,48 +80,12 @@ function M.default_base(root)
 	return nil
 end
 
----@class RvRefspec
----@field revs string[] rev arguments for git diff (may be empty)
----@field label string human-readable label
----@field touches_worktree boolean diff compares against the working tree
-
----Parse `:Rv` fargs into a refspec. Returns nil, err on invalid input.
----@param fargs string[]
----@return RvRefspec|nil, string|nil
-function M.parse_refspec(fargs)
-	fargs = fargs or {}
-	if #fargs == 0 then
-		return { revs = {}, label = "worktree vs index", touches_worktree = true }
-	end
-	if #fargs == 1 then
-		local a = fargs[1]
-		if a == "--cached" or a == "--staged" then
-			return { revs = { "--cached" }, label = "staged (index vs HEAD)", touches_worktree = false }
-		end
-		if a:sub(1, 1) == "-" then
-			return nil, ("unknown flag %q (only --cached/--staged supported)"):format(a)
-		end
-		if a:find("%.%.") then
-			-- A..B / A...B, allowing empty sides (git defaults them to HEAD)
-			return { revs = { a }, label = a, touches_worktree = false }
-		end
-		return { revs = { a }, label = a .. " vs worktree", touches_worktree = true }
-	end
-	if #fargs == 2 then
-		local a, b = fargs[1], fargs[2]
-		if a:sub(1, 1) == "-" or b:sub(1, 1) == "-" or a:find("%.%.") or b:find("%.%.") then
-			return nil, "expected two plain revs, e.g. `:Rv main HEAD`"
-		end
-		return { revs = { a, b }, label = a .. ".." .. b, touches_worktree = false }
-	end
-	return nil, "too many arguments — usage: :Rv [--cached | REF | A..B | A...B | A B]"
-end
-
----Full argv for the diff command.
----@param refspec RvRefspec
+---Full argv for diffing the worktree against base commit `sha`.
+---@param sha string
 ---@param context_lines integer
+---@param paths string[]|nil limit to these repo-relative paths
 ---@return string[]
-function M.diff_argv(refspec, context_lines)
+function M.diff_argv(sha, context_lines, paths)
 	local argv = {
 		"diff",
 		"--no-color",
@@ -131,9 +95,10 @@ function M.diff_argv(refspec, context_lines)
 		"--src-prefix=a/",
 		"--dst-prefix=b/",
 		"--unified=" .. tostring(context_lines),
+		sha,
+		"--",
 	}
-	vim.list_extend(argv, refspec.revs)
-	table.insert(argv, "--")
+	vim.list_extend(argv, paths or {})
 	return argv
 end
 
@@ -188,10 +153,61 @@ function M.read_worktree_file(root, path)
 	return lines, noeol, false
 end
 
----Completion candidates for :Rv.
+---Resolve a rev to a full commit sha, or nil.
+---@param root string
+---@param rev string
+---@return string|nil
+function M.rev_parse(root, rev)
+	local res = M.run(root, { "rev-parse", "--verify", "--quiet", rev .. "^{commit}" })
+	if not res.ok then
+		return nil
+	end
+	return trimmed(res)
+end
+
+---Merge-base of two revs, or nil.
+---@param root string
+---@param a string
+---@param b string
+---@return string|nil
+function M.merge_base(root, a, b)
+	local res = M.run(root, { "merge-base", a, b })
+	if not res.ok then
+		return nil
+	end
+	return trimmed(res)
+end
+
+---Content of `path` at commit `sha` as lines (CRs stripped, like a
+---buffer). nil when the path doesn't exist there (a new file), false for
+---binary content.
+---@param root string
+---@param sha string
+---@param path string repo-relative path
+---@return string[]|nil|false
+function M.show(root, sha, path)
+	local res = M.run(root, { "show", sha .. ":" .. path })
+	if not res.ok then
+		return nil
+	end
+	local raw = res.stdout
+	if raw:find("\0", 1, true) then
+		return false
+	end
+	local lines = vim.split(raw, "\n", { plain = true })
+	if #lines > 0 and lines[#lines] == "" then
+		table.remove(lines)
+	end
+	for i, l in ipairs(lines) do
+		lines[i] = (l:gsub("\r$", ""))
+	end
+	return lines
+end
+
+---Completion candidates for rev arguments.
 ---@return string[]
 function M.complete_refs()
-	local out = { "--cached", "HEAD", "HEAD~1", "HEAD~2", "HEAD~3" }
+	local out = { "HEAD", "HEAD~1", "HEAD~2", "HEAD~3" }
 	local ok, res = pcall(M.run, nil, {
 		"for-each-ref",
 		"--format=%(refname:short)",

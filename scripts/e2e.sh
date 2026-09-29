@@ -1,19 +1,21 @@
 #!/usr/bin/env bash
-# End-to-end test: build a sandbox repo, drive rv headless, assert export.
+# End-to-end test: build a sandbox repo, drive rv headless, assert behavior.
 set -euo pipefail
 
 RV_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-BOX="$(mktemp -d)/rvbox"
+TMP="$(mktemp -d)"
+BOX="$TMP/rvbox"
 mkdir -p "$BOX"
 cd "$BOX"
-trap 'rm -rf "$(dirname "$BOX")"' EXIT
+trap 'rm -rf "$TMP"' EXIT
+export XDG_STATE_HOME="$TMP/state" # keep drafts out of the real state dir
 
 git init -q -b main
 git config user.email rv@test.local
 git config user.name rv-test
 
 # --- commit 1: base files ------------------------------------------------
-cat > a.lua <<'EOF'
+cat > a.lua <<'LUA'
 local M = {}
 
 function M.add(a, b)
@@ -29,38 +31,22 @@ function M.mul(a, b)
 end
 
 return M
-EOF
-cat > b.py <<'EOF'
-import os
-
-def main():
-    print("hello")
-    return 0
-EOF
+LUA
 echo "# Readme" > README.md
-printf 'a\0b' > bin.dat
-printf 'x\r\ny\r\n' > crlf.txt
-printf 'no newline' > noeol.txt
+echo "*.log" > .gitignore
 git add -A && git commit -qm "base"
 
-# --- commit 2: edits, rename, delete, add --------------------------------
+# --- commit 2 ------------------------------------------------------------
 sed -i '' 's/return a + b/return a + b + 0/' a.lua
-git mv README.md docs.md
-echo "more docs" >> docs.md
-git rm -q b.py
-cat > c.ts <<'EOF'
-const x: number = 1;
-export default x;
-EOF
-printf 'c\0d' > bin.dat
 git add -A && git commit -qm "changes"
 
-# --- worktree state: staged + unstaged + untracked ------------------------
-echo "-- staged trailer" >> docs.md
-git add docs.md
-sed -i '' 's/return a - b/return a - b - 0/' a.lua   # unstaged
-echo "untracked" > new.lua                            # untracked
+# --- worktree state vs HEAD: staged + unstaged + deletion + untracked ----
+echo "more docs" >> README.md
+git add README.md                                     # staged
+sed -i '' 's/return a - b/return a - b - 0/' a.lua    # unstaged change
+sed -i '' '/function M.mul/,/^end/d' a.lua            # unstaged deletion
+printf 'local N = 1\nreturn N\n' > new.lua            # untracked
+echo "noise" > debug.log                              # ignored
 
-# --- headless drive --------------------------------------------------------
 nvim --headless --clean --cmd "set rtp+=$RV_ROOT" -l "$RV_ROOT/scripts/e2e.lua" "$BOX"
 echo "E2E PASS"

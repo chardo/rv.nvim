@@ -1,156 +1,188 @@
-# rv.nvim
+# rv.nvim (v2 — in-buffer review)
 
-Review git diffs inside Neovim, leave comments on lines or visual-mode
-ranges, and export everything as one markdown blob to your clipboard —
-ready to paste into a coding agent like Claude Code.
+Review changes **inside your normal buffers**. Browse the codebase the way
+you do when editing — telescope, `gd`, `<S-l>`, whatever — while rv marks
+what changed against a base commit, lets you peek at deleted code inline,
+and collects comments on lines or ranges. Export everything as one
+markdown blob to the clipboard, ready to paste into a coding agent.
 
-Zero dependencies. Inline (unified) diff view. Comments survive diff
-refreshes, file edits, and Neovim restarts.
+Zero dependencies (telescope and gitsigns are used when present).
+
+> v1 (the dedicated tab-based diff view) lives on `main` in `~/rv`.
+> `RV1=1 nvim` loads it instead. Drafts are stored separately, so the two
+> don't share comments.
 
 ## Requirements
 
 - Neovim 0.10+
 - `git` in `$PATH`
-- A clipboard provider for `"+` (pbcopy on macOS — already there)
+- A clipboard provider for `"+`
 
 ## Install (lazy.nvim)
 
 ```lua
--- lua/plugins/rv.lua
-return {
-	{
-		dir = vim.fn.expand("~/rv"),
-		name = "rv",
-		lazy = false,
-		config = function()
-			require("rv").setup({})
-		end,
-	},
+{
+	dir = vim.fn.expand("~/rv2"),
+	name = "rv",
+	lazy = false,
+	config = function()
+		require("rv").setup({})
+	end,
 }
 ```
 
-Optional which-key group:
+Statusline (lualine) — empty when no session is live:
 
 ```lua
-{ "<leader>r", group = "Review" },
+lualine_x = {
+	{
+		function() return require("rv").statusline() end,
+		cond = function() return require("rv").statusline() ~= "" end,
+	},
+	"encoding", "fileformat", "filetype",
+},
 ```
 
-## Usage
+It reads like `rv:HEAD ✎3 ✓4/9 [unseen]`: base, comment count, files
+marked seen / files changed, and whether the current file is seen.
+
+## Sessions
+
+A review **session** is a base commit plus a comment store. While one is
+live, every file buffer in the repo is decorated; stop it and everything
+disappears (comments stay in the draft). `<leader>rS` shows the full
+status; the statusline shows at a glance.
+
+The base defaults to `HEAD` — all uncommitted work (staged + unstaged +
+untracked). `<leader>rb` picks another: `HEAD~1`, the whole branch
+(merge-base with `main`), or any ref. `:Rv main...` means merge-base with
+`main`; `:Rv abc123` diffs against that commit. If the base is `HEAD` and
+you commit, rv notices and re-diffs.
+
+## Keys
 
 | Key | Action |
 |---|---|
-| `<leader>rr` | Open a review (pick the diff to review) |
-| `<leader>rR` | Toggle between the review and your editor (resumes from draft if needed) |
-| `<leader>re` | Export all comments to the clipboard as markdown |
-| `<leader>rc` | List comments (jump with `<CR>`, delete with `dd`) |
-| `<leader>rd` | Discard all comments for this repo + branch (confirms first) |
+| `<leader>rr` | Start / stop the session (base from the draft, else `HEAD`) |
+| `<leader>rS` | Session status |
+| `<leader>rb` | Choose the base |
+| `<leader>rc` | Comment on the line, or edit the comment under the cursor |
+| `<leader>rc` (visual) | Comment on the selected lines |
+| `<leader>rx` | Delete the comment under the cursor |
+| `<leader>ri` | Show / hide deleted lines for the change under the cursor |
+| `<leader>rI` | Show / hide deleted lines for every change in the buffer |
+| `<leader>rh` | Show / hide full comment bodies (default: end-of-line hints) |
+| `<leader>rf` | Changed files (telescope, with diff preview; `✓` = seen) |
+| `<leader>rv` | Toggle seen for this file |
+| `<leader>rl` | List comments |
+| `<leader>re` | Export all comments to the clipboard |
+| `<leader>rD` | Discard all comments + seen marks (confirms) |
+| `]h` / `[h` | Next / previous change (in session buffers) |
+| `]r` / `[r` | Next / previous comment (crosses files) |
 
-Or `:Rv [refspec]` directly:
+Commenting starts a session if none is running. In the comment editor:
+`<C-s>` saves, `<Esc>` cancels; saving an empty body deletes the comment.
 
-| Command | Diff |
-|---|---|
-| `:Rv` | pick from presets |
-| `:Rv --cached` | staged vs HEAD |
-| `:Rv HEAD` | all uncommitted (worktree vs HEAD) |
-| `:Rv A..B` / `:Rv A B` | between two revs |
-| `:Rv A...B` | merge-base of A and B vs B |
-| `:Rv main` | main vs worktree |
+Commands: `:Rv [base]`, `:RvStatus`, `:RvExport`, `:RvDiscard[!]`.
 
-### In the review buffer
+## What you see
 
-All your normal vim navigation, search, and mappings work untouched.
-The buffer is read-only, so `c`/`d` are repurposed — they can't edit
-anything here anyway:
+- **Changed lines** — line numbers colored (`RvAddNr` / `RvChangeNr`).
+  rv uses the number column so it doesn't fight gitsigns for the sign
+  column; with `gitsigns = true` (default) rv also points gitsigns at the
+  session's base so both agree.
+- **Deletions** — a `╶─ 3 lines deleted ───` virtual line where code was
+  removed. `<leader>ri` on it (or on a changed line) expands the original
+  lines inline, with the base file's treesitter highlighting.
+- **Comments** — a sign on each commented line plus an end-of-line hint.
+  Warning-colored signs mean rv had to re-find the code (moved) or
+  couldn't (lost its line).
 
-| Key | Action |
-|---|---|
-| `c` | Comment on the current line (or edit the comment under the cursor) |
-| `c` (visual) | Comment on the selected line range (`V` or `v`) |
-| `dc` | Delete the comment under the cursor |
-| `]c` / `[c` | Next / previous comment |
-| `]f` / `[f` | Next / previous file |
-| `q` | Close the review (comments are saved) |
-| `g?` | Help |
+Diffs are computed live against the buffer (Neovim's built-in xdiff), so
+unsaved edits and agent writes show up immediately.
 
-File panel: `<CR>` jumps to the file in the diff, `q` closes the panel.
-Filenames are shown first with the (shortened) directory dimmed after them.
+### Commenting on deleted code
 
-The review lives in its own tabpage with pinned buffers (`winfixbuf`), so
-`:bnext`/`<S-l>` can't swap the diff away. `<leader>rR` bounces you between
-the review and the tab you came from — treat it as a review toggle.
+Put the comment on the line **right below the deletion marker**. Any
+deletion touching a comment's range (or its export context) is included
+in the exported snippet as `-` lines.
 
-In the comment editor: `<C-s>` saves, `<Esc>` (normal mode) cancels.
-Saving an empty body deletes the comment.
+## Seen marks
 
-### Workflow with a coding agent
-
-1. Agent finishes a change → `<leader>rr`, pick "Working tree".
-2. Read the diff, `V` + `c` on anything that needs attention.
-3. `<leader>re` → paste into the agent.
-4. Agent edits files → the review auto-refreshes on save, comments stay
-   anchored. Re-anchored comments show a warning-colored sign; ones whose
-   lines vanished are marked *(line may have moved)* in the export.
+`<leader>rv` marks a file seen. Like GitHub's "Viewed", the mark resets
+automatically if the file's diff changes afterwards (tracked by a hash of
+its changes on disk).
 
 ## Comment anchoring
 
-Comments are keyed by file + side (new/old) + line range, plus a text
-fingerprint of the anchored lines. On every refresh/resume each comment
-is re-anchored:
+Comments are file + line range + a fingerprint of the lines' text.
 
-1. exact position + text match → `ok`
-2. fingerprint found elsewhere in the file's diff (≥ 60% subsequence
-   match, endpoints intact) → `moved`
-3. otherwise clamped to the nearest changed line → `orphaned` (export
-   keeps the original snippet and flags it)
+- While the buffer is open, an extmark tracks the range through your
+  edits (and undo).
+- When a file is (re)loaded — opened later, or rewritten by an agent — the
+  comment is re-found: exact text at its old spot or nearest elsewhere →
+  `ok`; ≥ 60% ordered match → `moved`; otherwise `orphaned` (export keeps
+  the original code and flags it).
+
+## Export
+
+```markdown
+## Code review — my-branch (abc1234) — 2026-09-29 14:02
+Base: `HEAD` (abc1234) · 3 comments
+
+### 1. lua/a.lua:8
+> why the - 0?
+
+```lua
+ function M.sub(a, b)
+-	return a - b
++	return a - b - 0
+ end
+```
+```
+
+Comments on untouched code are exported too, marked *(unchanged code)*.
+Export works without a live session (from the draft).
 
 ## Drafts
 
-Comments persist to
-`~/.local/state/nvim/rv/<repo>/<branch>.json` on every change — one
-draft per repo + branch. `<leader>rR` restores them (re-anchored against
-the current diff) even after restarting Neovim. Comments follow the
-branch, not the refspec — opening a different range on the same branch
-re-anchors the same comments. `<leader>rd` / `:RvDiscard` wipes them
-(with confirmation) when a review cycle is done.
+`~/.local/state/nvim/rv2/<repo>/<branch>.json` — base, comments, seen
+marks; saved on every change. One per repo + branch.
 
 ## Config (defaults)
 
 ```lua
 require("rv").setup({
-	context_lines = 3,          -- diff context
-	keymaps = true,             -- register <leader>r* maps
-	auto_refresh = true,        -- refresh review on BufWritePost
-	refresh_debounce_ms = 300,
-	export = { context = 2 },   -- snippet padding lines in the export
+	keymaps = true,
+	context_lines = 3,           -- diff context for the changed-files preview
+	refresh_debounce_ms = 150,   -- re-diff after edits
+	export = { context = 2, max_snippet_lines = 80 },
 	anchor = { min_ratio = 0.6 },
-	panel_width = 36,
-	max_ts_hunk_lines = 4000,   -- skip treesitter above this per hunk
+	gitsigns = true,             -- sync gitsigns' base with the session
+	max_ts_lines = 20000,        -- no treesitter for larger base files
 })
 ```
 
-Highlight groups (all overridable): `RvFileHeader`, `RvHunkHeader`,
-`RvAddPrefix`, `RvDelPrefix`, `RvCommentSign`, `RvCommentSignMoved`,
-`RvCommentRange`, `RvCommentBody`.
+Highlight groups (all `default = true` links, override freely):
+`RvAddNr`, `RvChangeNr`, `RvDeleteMarker`, `RvDeletedLine`, `RvAddedLine`,
+`RvCommentSign`, `RvCommentSignMoved`, `RvCommentHint`, `RvCommentBody`,
+`RvSeen`.
 
-## Known limitations (v1)
+## Known limitations
 
-- Deleted lines get diff coloring but no treesitter tokens.
-- One draft per repo + branch (the refspec is stored inside it).
-- Treesitter runs per hunk, so tokens spanning hunk gaps may be slightly
-  off — cosmetic only.
-
-Untracked files are included as synthetic "added" entries when the
-review touches the worktree (e.g. `:Rv`, `:Rv HEAD`). Binary and empty
-untracked files get a header with a `(binary file)` / `(empty file)`
-note instead of a hunk.
-
-Roadmap: side-by-side view (the renderer is isolated behind
-`diff.flatten` for exactly this), old-side treesitter, telescope backend
-for the comment list.
+- The cursor can't sit on deleted lines (they're virtual), so comments on
+  deletions go on the line below the marker. A peek float that makes old
+  lines commentable is a possible follow-up.
+- A deletion at the very top of a file renders above line 1, which Neovim
+  only shows once you scroll up past it (`<C-y>`).
+- Line numbers must be on (`number` / `relativenumber`) for changed-line
+  coloring.
+- Renamed files diff against their old path when the rename is visible to
+  `git diff -M`.
 
 ## Development
 
 ```sh
-nvim --headless -l scripts/smoke.lua   # unit tests (parser, remap, export)
-./scripts/e2e.sh                       # end-to-end against a sandbox repo
+nvim --headless -l scripts/smoke.lua   # unit tests (hunks, anchoring, snippets, store)
+./scripts/e2e.sh                       # end-to-end in a sandbox repo
 ```

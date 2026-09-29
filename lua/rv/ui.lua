@@ -103,6 +103,7 @@ function M.__debug_save(body)
 	end
 	local buf = vim.api.nvim_win_get_buf(editor_win)
 	vim.api.nvim_buf_set_lines(buf, 0, -1, false, vim.split(body, "\n", { plain = true }))
+	vim.cmd.stopinsert()
 	pending_save()
 	pending_save = nil
 end
@@ -188,25 +189,27 @@ function M.select_list(opts)
 end
 
 -- ---------------------------------------------------------------------------
--- Help
+-- Info float (status, help)
 -- ---------------------------------------------------------------------------
 
+---@param title string
 ---@param lines string[]
-function M.help(lines)
+function M.info(title, lines)
 	local width = 40
 	for _, l in ipairs(lines) do
-		width = math.max(width, #l + 4)
+		width = math.max(width, vim.fn.strdisplaywidth(l) + 4)
 	end
 	local buf, win = M.float({
-		title = "rv help",
+		title = title,
 		width = width,
 		height = #lines,
 		footer = "q close",
 	})
+	vim.wo[win].wrap = false
 	vim.bo[buf].modifiable = true
 	vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
 	vim.bo[buf].modifiable = false
-	for _, key in ipairs({ "q", "<Esc>", "g?" }) do
+	for _, key in ipairs({ "q", "<Esc>" }) do
 		vim.keymap.set("n", key, function()
 			close_win(win)
 		end, { buffer = buf, silent = true })

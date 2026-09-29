@@ -1,16 +1,11 @@
--- Treesitter token highlighting for code rows in the diff buffer.
+-- Treesitter highlighting for base-commit text shown as virtual lines.
 --
--- Strategy: per hunk, load the hunk's context+add lines into a hidden
--- scratch buffer with the file's language, read captures column-by-column,
--- and copy them onto the diff buffer as extmarks. Deleted lines keep only
--- the diff background (v1 limitation). Missing parser -> silently skip.
-local diff = require("rv.diff")
-
+-- The whole base file is parsed once with a string parser and captures are
+-- collected per line, so deleted lines get the same tokens they had in the
+-- original file. Missing parser/query -> plain text, silently.
 local M = {}
 
-M.ns = vim.api.nvim_create_namespace("rv_ts")
-
-M.opts = { max_hunk_lines = 4000 }
+M.opts = { max_lines = 20000 }
 
 -- (capture, lang) -> highlight group name or false
 local group_cache = {}
@@ -38,117 +33,133 @@ local function resolve_group(capture, lang)
 	return nil
 end
 
----Language for a repo-relative path, or nil.
-local function lang_for(path)
-	if not path then
-		return nil
-	end
-	local ok, ft = pcall(vim.filetype.match, { filename = path })
-	if not ok or not ft then
+function M.clear_cache()
+	group_cache = {}
+end
+
+---Treesitter language for a filetype, or nil.
+---@param ft string
+---@return string|nil
+function M.lang_for_ft(ft)
+	if not ft or ft == "" then
 		return nil
 	end
 	return vim.treesitter.language.get_lang(ft) or ft
 end
 
----Per-line capture spans from a hidden buffer holding `lines` in `lang`.
----Returns list-of-lists: spans[i] = { {scol, ecol, group}, ... } (0-based cols)
-local function capture_spans(lines, lang)
-	local buf = vim.api.nvim_create_buf(false, true)
-	vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
-	local ok = pcall(vim.treesitter.start, buf, lang)
-	if not ok then
-		vim.api.nvim_buf_delete(buf, { force = true })
+---Per-line highlight runs for `lines` parsed as `lang`: runs[i] is a list
+---of { scol, ecol, group } (0-based byte columns, non-overlapping, sorted).
+---nil when the language can't be parsed.
+---@param lines string[]
+---@param lang string|nil
+---@return table<integer, { [1]: integer, [2]: integer, [3]: string }[]>|nil
+function M.line_runs(lines, lang)
+	if not lang or #lines == 0 or #lines > M.opts.max_lines then
+		return nil
+	end
+	local text = table.concat(lines, "\n")
+	local ok, parser = pcall(vim.treesitter.get_string_parser, text, lang)
+	if not ok or not parser then
+		return nil
+	end
+	local qok, query = pcall(vim.treesitter.query.get, lang, "highlights")
+	if not qok or not query then
+		return nil
+	end
+	local tree = parser:parse()[1]
+	if not tree then
 		return nil
 	end
 
-	local spans = {}
-	for row = 0, #lines - 1 do
-		local line_spans = {}
-		local width = #lines[row + 1]
-		local cur = nil -- { scol, group }
-		for col = 0, width - 1 do
-			local caps = vim.treesitter.get_captures_at_pos(buf, row, col)
-			local group = nil
-			-- innermost capture wins (last in the list)
-			for i = #caps, 1, -1 do
-				local name = caps[i].capture
-				if name and not name:match("^_") and name ~= "spell" and name ~= "nospell" then
-					group = resolve_group(name, lang)
-					if group then
-						break
+	-- per line: byte -> group; later (inner) captures overwrite outer ones
+	local by_line = {}
+	for id, node in query:iter_captures(tree:root(), text, 0, -1) do
+		local name = query.captures[id]
+		if name and not name:match("^_") and name ~= "spell" and name ~= "nospell" then
+			local group = resolve_group(name, lang)
+			if group then
+				local sr, sc, er, ec = node:range()
+				for r = sr, er do
+					local line = lines[r + 1]
+					if line then
+						local s = (r == sr) and sc or 0
+						local e = (r == er) and ec or #line
+						local cols = by_line[r + 1]
+						if not cols then
+							cols = {}
+							by_line[r + 1] = cols
+						end
+						for c = s, e - 1 do
+							cols[c] = group
+						end
 					end
 				end
 			end
-			if cur and cur.group ~= group then
-				if cur.group then
-					table.insert(line_spans, { cur.scol, col, cur.group })
-				end
-				cur = group and { scol = col, group = group } or nil
-			elseif not cur and group then
-				cur = { scol = col, group = group }
-			end
 		end
-		if cur and cur.group then
-			table.insert(line_spans, { cur.scol, width, cur.group })
-		end
-		spans[row + 1] = line_spans
 	end
 
-	vim.api.nvim_buf_delete(buf, { force = true })
-	return spans
+	local runs = {}
+	for lnum, cols in pairs(by_line) do
+		local out, cur, start = {}, nil, 0
+		for c = 0, #lines[lnum] do
+			local g = cols[c]
+			if g ~= cur then
+				if cur then
+					table.insert(out, { start, c, cur })
+				end
+				cur, start = g, c
+			end
+		end
+		runs[lnum] = out
+	end
+	return runs
 end
 
----Apply treesitter token extmarks onto the diff buffer for all files.
----@param bufnr integer diff buffer
----@param session RvSession
-function M.apply(bufnr, session)
-	vim.api.nvim_buf_clear_namespace(bufnr, M.ns, 0, -1)
-
-	-- group buffer rows by (file_idx, hunk_idx) for context+add rows
-	---@type table<string, { lang: string, rows: integer[], texts: string[] }>
-	local jobs = {}
-	local job_order = {}
-	local lang_by_file = {}
-
-	for r, row in ipairs(session.rows) do
-		if row.kind == "context" or row.kind == "add" then
-			local fi = row.file_idx
-			if lang_by_file[fi] == nil then
-				lang_by_file[fi] = lang_for(diff.display_path(session.files[fi])) or false
+---Virtual-line chunks for one line of text: token highlights layered over
+---`base_group`, tabs expanded, padded with `base_group` to `width` cells.
+---@param text string
+---@param runs { [1]: integer, [2]: integer, [3]: string }[]|nil
+---@param base_group string
+---@param tabstop integer
+---@param width integer
+---@return table[] chunks
+function M.virt_chunks(text, runs, base_group, tabstop, width)
+	local chunks, col = {}, 0
+	local function push(s, group)
+		if s == "" then
+			return
+		end
+		-- expand tabs against the running display column
+		local parts = {}
+		for piece, tab in s:gmatch("([^\t]*)(\t?)") do
+			if piece ~= "" then
+				table.insert(parts, piece)
+				col = col + vim.fn.strdisplaywidth(piece)
 			end
-			local lang = lang_by_file[fi]
-			if lang then
-				local key = fi .. ":" .. (row.hunk_idx or 0)
-				local job = jobs[key]
-				if not job then
-					job = { lang = lang, rows = {}, texts = {} }
-					jobs[key] = job
-					table.insert(job_order, key)
-				end
-				table.insert(job.rows, r)
-				table.insert(job.texts, row.text)
+			if tab ~= "" then
+				local n = tabstop - (col % tabstop)
+				table.insert(parts, (" "):rep(n))
+				col = col + n
 			end
 		end
+		table.insert(chunks, { table.concat(parts), group and { base_group, group } or base_group })
 	end
 
-	for _, key in ipairs(job_order) do
-		local job = jobs[key]
-		if #job.texts <= M.opts.max_hunk_lines then
-			local spans = capture_spans(job.texts, job.lang)
-			if spans then
-				for i, bufrow in ipairs(job.rows) do
-					for _, span in ipairs(spans[i] or {}) do
-						-- +2: skip the "X " marker prefix in the rendered line
-						pcall(vim.api.nvim_buf_set_extmark, bufnr, M.ns, bufrow - 1, span[1] + 2, {
-							end_col = span[2] + 2,
-							hl_group = span[3],
-							priority = 100,
-						})
-					end
-				end
-			end
+	local pos = 0
+	for _, r in ipairs(runs or {}) do
+		if r[1] > pos then
+			push(text:sub(pos + 1, r[1]))
 		end
+		push(text:sub(r[1] + 1, r[2]), r[3])
+		pos = r[2]
 	end
+	if pos < #text then
+		push(text:sub(pos + 1))
+	end
+	if col < width then
+		table.insert(chunks, { (" "):rep(width - col), base_group })
+	end
+	return chunks
 end
 
 return M

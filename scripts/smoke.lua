@@ -6,8 +6,9 @@ local plugin_root = vim.fn.fnamemodify(script, ":p:h:h")
 vim.opt.rtp:prepend(plugin_root)
 
 local diff = require("rv.diff")
+local hunks = require("rv.hunks")
 local comments = require("rv.comments")
-local render = require("rv.render")
+local hl = require("rv.hl")
 
 local failures = 0
 local function check(cond, msg)
@@ -177,35 +178,6 @@ do
 end
 
 -- ---------------------------------------------------------------------------
--- Flatten / rows
--- ---------------------------------------------------------------------------
-
-do
-	local files = diff.parse(FIX_MODIFIED)
-	local rows = diff.flatten(files)
-	-- 1 file header + 1 hunk header + 8 code lines
-	eq(#rows, 10, "flatten: row count")
-	eq(rows[1].kind, "file-header", "flatten: first row file header")
-	eq(rows[2].kind, "hunk-header", "flatten: second row hunk header")
-	eq(rows[5].kind, "del", "flatten: del row position")
-	eq(diff.render_line(rows[5]), "- local c = a + b", "flatten: del render text")
-	eq(diff.render_line(rows[6]), "+ local c = a * b", "flatten: add render text")
-	check(rows[2].text:find("@@ %-3,7 %+3,8 @@") ~= nil, "flatten: hunk header text")
-end
-
-do
-	local files = diff.parse(FIX_MULTI)
-	local rows = diff.flatten(files)
-	local headers = 0
-	for _, r in ipairs(rows) do
-		if r.kind == "file-header" then
-			headers = headers + 1
-		end
-	end
-	eq(headers, 6, "flatten: one header per file")
-end
-
--- ---------------------------------------------------------------------------
 -- synthetic_added (untracked files)
 -- ---------------------------------------------------------------------------
 
@@ -235,205 +207,174 @@ do
 	eq(f.hunks[1].lines[1].noeol, true, "synth: noeol flag set on last line")
 end
 
-do
-	-- empty file: 0 hunks, renders as a header + "(empty file)" note
-	local f = diff.synthetic_added("empty.txt", {}, false)
-	eq(#f.hunks, 0, "synth: empty file has no hunks")
-	eq(f.additions, 0, "synth: empty file 0 additions")
-	local rows = diff.flatten({ f })
-	eq(#rows, 2, "synth: empty file -> header + note")
-	eq(rows[1].kind, "file-header", "synth: empty file header row")
-	eq(rows[2].kind, "note", "synth: empty file note row")
-	check(rows[2].text:find("empty"), "synth: empty file note text")
-end
 
 do
-	-- flatten + render + commentable: synthetic added file behaves like a real one
-	local f = diff.synthetic_added("u.lua", { "a = 1", "b = 2" }, false)
-	local rows = diff.flatten({ f })
-	-- 1 file-header + 1 hunk-header + 2 add rows
-	eq(#rows, 4, "synth: flatten row count")
-	eq(rows[1].kind, "file-header", "synth: flatten file-header")
-	eq(rows[2].kind, "hunk-header", "synth: flatten hunk-header")
-	eq(rows[3].kind, "add", "synth: flatten add row 1")
-	eq(rows[4].kind, "add", "synth: flatten add row 2")
-	eq(diff.render_line(rows[3]), "+ a = 1", "synth: render add line")
-	check(diff.is_commentable(rows[3]), "synth: add row is commentable")
-
-	-- resolve_span on the synthetic adds -> new side, lines 1-2
-	local a = assert(diff.resolve_span(rows, 3, 4))
-	eq(a.side, "new", "synth: span resolves to new side")
-	eq(a.line_start, 1, "synth: span line_start")
-	eq(a.line_end, 2, "synth: span line_end")
+	local f = diff.parse(FIX_MODIFIED)[1]
+	local g = vim.deepcopy(f)
+	g.hunks[1].lines[1].new_lineno = 99 -- line numbers don't matter
+	eq(diff.content_hash(f), diff.content_hash(g), "hash: ignores line numbers")
+	g.hunks[1].lines[4].text = "local c = a / b"
+	check(diff.content_hash(f) ~= diff.content_hash(g), "hash: changes with content")
+	local u = diff.unified_lines(f)
+	check(u[1]:find("^@@ %-3,7 %+3,8 @@") ~= nil, "unified: hunk header")
+	eq(u[4], "-local c = a + b", "unified: del line")
 end
 
 -- ---------------------------------------------------------------------------
--- resolve_span
+-- Live hunks
 -- ---------------------------------------------------------------------------
 
+local BASE = { "a", "b", "c", "d", "e", "f" }
+
 do
-	local rows = diff.flatten(diff.parse(FIX_MODIFIED))
-	-- rows: 1 fh, 2 hh, 3 ctx(a=1), 4 ctx(b=2), 5 del, 6 add, 7 add, 8 ctx(return), 9 ctx(end), 10 ctx(trailer)
-
-	local a = assert(diff.resolve_span(rows, 6, 7))
-	eq(a.side, "new", "span: adds resolve to new side")
-	eq(a.line_start, 5, "span: add range start")
-	eq(a.line_end, 6, "span: add range end")
-
-	local d = assert(diff.resolve_span(rows, 5, 5))
-	eq(d.side, "old", "span: single del resolves to old side")
-	eq(d.line_start, 5, "span: del lineno")
-
-	local mixed = assert(diff.resolve_span(rows, 5, 7))
-	eq(mixed.side, "new", "span: add-majority mixed selection -> new")
-
-	local tie = assert(diff.resolve_span(rows, 5, 6))
-	eq(tie.side, "new", "span: tie -> new")
-
-	local trimmed = assert(diff.resolve_span(rows, 1, 4))
-	eq(trimmed.row_start, 3, "span: leading headers trimmed")
-	eq(trimmed.side, "new", "span: context-only -> new")
-	eq(trimmed.line_start, 3, "span: context new lineno start")
-
-	local none, err = diff.resolve_span(rows, 1, 2)
-	check(none == nil and err ~= nil, "span: header-only selection rejected")
+	local h = hunks.compute(BASE, { "a", "b", "C", "d", "e", "f" })
+	eq(#h, 1, "hunks: one change")
+	eq({ h[1].kind, h[1].old_start, h[1].old_count, h[1].new_start, h[1].new_count },
+		{ "change", 3, 1, 3, 1 }, "hunks: change coords")
+	eq(h[1].attach, 3, "hunks: change deletions attach above first new line")
 end
 
 do
-	local rows = diff.flatten(diff.parse(FIX_MULTI))
-	-- find a span that crosses from file1 into file2
-	local file2_header
-	for r, row in ipairs(rows) do
-		if row.kind == "file-header" and row.file_idx == 2 then
-			file2_header = r
-			break
-		end
+	local h = hunks.compute(BASE, { "a", "b", "e", "f" })
+	eq({ h[1].kind, h[1].old_start, h[1].old_count, h[1].new_count }, { "delete", 3, 2, 0 }, "hunks: delete coords")
+	eq(h[1].new_start, 2, "hunks: delete follows line 2")
+	eq(h[1].attach, 3, "hunks: delete marker sits above line 3")
+	eq(hunks.anchor_line(h[1], 4), 3, "hunks: delete anchor line")
+	check(hunks.at_line(h, 3, 4) == h[1], "hunks: cursor on marker line finds the deletion")
+	check(hunks.at_line(h, 2, 4) == nil, "hunks: line above the gap is not the deletion")
+end
+
+do
+	local h = hunks.compute(BASE, { "a", "b", "c", "d" })
+	eq(h[1].attach, 5, "hunks: EOF deletion attaches past last line")
+	eq(hunks.anchor_line(h[1], 4), 4, "hunks: EOF deletion anchored to last line")
+	local h0 = hunks.compute(BASE, { "c", "d", "e", "f" })
+	eq({ h0[1].new_start, h0[1].attach }, { 0, 1 }, "hunks: top-of-file deletion")
+end
+
+do
+	local h = hunks.compute(BASE, { "a", "x", "y", "b", "c", "d", "e", "f" })
+	eq({ h[1].kind, h[1].old_count, h[1].new_start, h[1].new_count }, { "add", 0, 2, 2 }, "hunks: add coords")
+	check(hunks.at_line(h, 3, 8) == h[1], "hunks: cursor inside add")
+	eq(#hunks.compute({}, { "new", "file" }), 1, "hunks: new file is one add")
+	eq(#hunks.compute(BASE, BASE), 0, "hunks: identical -> none")
+end
+
+-- ---------------------------------------------------------------------------
+-- Snippets
+-- ---------------------------------------------------------------------------
+
+do
+	local cur = { "a", "b", "e", "f" }
+	local h = hunks.compute(BASE, cur)
+	-- comment on the line under the deletion marker, no padding
+	local s, changed = hunks.snippet(BASE, cur, h, 3, 3, 0)
+	eq(s, { "-c", "-d", " e" }, "snippet: deletion above commented line included")
+	check(changed, "snippet: has_changes")
+	local s2 = hunks.snippet(BASE, cur, h, 1, 1, 1)
+	eq(s2, { "a", "b" }, "snippet: deletion outside window excluded")
+end
+
+do
+	local cur = { "a", "b", "C", "d", "e", "f" }
+	local h = hunks.compute(BASE, cur)
+	local s = hunks.snippet(BASE, cur, h, 3, 3, 1)
+	eq(s, { " b", "-c", "+C", " d" }, "snippet: change shows old and new")
+	local plain, changed = hunks.snippet(BASE, cur, h, 6, 6, 1)
+	eq(plain, { "e", "f" }, "snippet: unchanged code comes back unprefixed")
+	check(not changed, "snippet: unchanged -> has_changes false")
+	local eof = hunks.snippet(BASE, { "a", "b", "c", "d" }, hunks.compute(BASE, { "a", "b", "c", "d" }), 4, 4, 0)
+	eq(eof, { " d", "-e", "-f" }, "snippet: EOF deletion after last line")
+	local capped = hunks.snippet(BASE, BASE, {}, 1, 6, 0, 3)
+	eq(capped, { "a", "b", "c", "… (3 more lines)" }, "snippet: max_lines cap")
+end
+
+-- ---------------------------------------------------------------------------
+-- Comment anchoring
+-- ---------------------------------------------------------------------------
+
+local FILE = {
+	"local M = {}",
+	"",
+	"function M.add(a, b)",
+	"  return a + b",
+	"end",
+	"",
+	"return M",
+}
+
+do
+	local c = comments.new("m.lua", 3, 5, FILE, "why")
+	eq(c.fingerprint, { "function M.add(a, b)", "return a + b", "end" }, "anchor: fingerprint trimmed")
+	eq(c.original[2], "  return a + b", "anchor: original raw")
+	comments.reanchor(c, FILE)
+	eq({ c.line_start, c.line_end, c.status }, { 3, 5, "ok" }, "anchor: exact in place")
+
+	local shifted = vim.list_extend({ "-- header", "-- more" }, FILE)
+	comments.reanchor(c, shifted)
+	eq({ c.line_start, c.line_end, c.status }, { 5, 7, "ok" }, "anchor: shifted exact is still ok")
+
+	local edited = vim.deepcopy(shifted)
+	table.insert(edited, 6, "  assert(a)")
+	c.line_start, c.line_end = 5, 7
+	comments.reanchor(c, edited)
+	eq({ c.line_start, c.line_end, c.status }, { 5, 8, "moved" }, "anchor: inserted line -> moved, range grows")
+
+	local gone = { "local M = {}", "return M" }
+	comments.reanchor(c, gone)
+	eq(c.status, "orphaned", "anchor: vanished -> orphaned")
+	check(c.line_start >= 1 and c.line_start <= 2, "anchor: orphan clamped into file")
+end
+
+do
+	local store = {}
+	local a = comments.new("b.lua", 10, 12, vim.fn["repeat"]({ "x" }, 20), "a")
+	local b = comments.new("a.lua", 5, 5, vim.fn["repeat"]({ "x" }, 20), "b")
+	local c = comments.new("b.lua", 11, 11, vim.fn["repeat"]({ "x" }, 20), "c")
+	store[a.id], store[b.id], store[c.id] = a, b, c
+	local sorted = comments.sorted(store)
+	eq({ sorted[1].body, sorted[2].body, sorted[3].body }, { "b", "a", "c" }, "sorted: by file then line")
+	eq(comments.at_line(store, "b.lua", 11)[1].body, "c", "at_line: innermost first")
+	eq(#comments.for_file(store, "b.lua"), 2, "for_file")
+end
+
+-- ---------------------------------------------------------------------------
+-- Highlight chunks
+-- ---------------------------------------------------------------------------
+
+do
+	local ch = hl.virt_chunks("\tx = 1", { { 1, 2, "Identifier" } }, "Del", 4, 10)
+	eq(ch[1], { "    ", "Del" }, "chunks: tab expanded to tabstop")
+	eq(ch[2], { "x", { "Del", "Identifier" } }, "chunks: token layered over base group")
+	eq(ch[#ch], { " ", "Del" }, "chunks: padded to width (9 cells + 1)")
+	local runs = hl.line_runs({ "local x = 1", "return x" }, "lua")
+	if runs then
+		check(runs[1] and #runs[1] > 0, "runs: lua keyword highlighted")
+	else
+		io.write("skip  runs: no lua parser\n")
 	end
-	local a = assert(diff.resolve_span(rows, file2_header - 3, file2_header + 2))
-	eq(a.file_idx, 1, "span: cross-file selection clamps to first file")
-	eq(a.clamped, true, "span: clamped flag set")
 end
 
 -- ---------------------------------------------------------------------------
--- Comments: fingerprint + remap
+-- Draft store
 -- ---------------------------------------------------------------------------
-
-local function make_session(fixture)
-	local files = diff.parse(fixture)
-	return {
-		root = "/tmp/rv-smoke-fake-root",
-		branch = "smoke",
-		refspec = { revs = {}, label = "worktree vs index", touches_worktree = true },
-		files = files,
-		rows = diff.flatten(files),
-		comments = {},
-	}
-end
-
--- silence draft persistence for in-memory tests
-local real_save = comments.save
-comments.save = function() end
 
 do
-	local s = make_session(FIX_MODIFIED)
-	local anchor = assert(diff.resolve_span(s.rows, 6, 7))
-	local c = comments.add(s, anchor, "prefer explicit names here")
-	eq(c.file, "lua/mod.lua", "comment: file path")
-	eq(c.side, "new", "comment: side")
-	eq(#c.fingerprint, 2, "comment: fingerprint length")
-	eq(c.fingerprint[1].text, "local c = a * b", "comment: fingerprint text trimmed")
-	check(#c.snippet > 0, "comment: snippet captured")
-
-	local rs, re = comments.row_range(s, c)
-	eq(rs, 6, "comment: row_range start")
-	eq(re, 7, "comment: row_range end")
-
-	local at = comments.at_row(s, 6)
-	eq(#at, 1, "comment: at_row finds it")
-
-	-- Remap stage 3: unchanged diff -> ok
-	comments.remap_all(s)
-	eq(c.status, "ok", "remap: exact match stays ok")
-
-	-- Remap stage 4: hunk shifted down by 10 lines (same texts) -> moved
-	local shifted = FIX_MODIFIED:gsub("@@ %-3,7 %+3,8 @@", "@@ -13,7 +13,8 @@")
-	s.files = diff.parse(shifted)
-	s.rows = diff.flatten(s.files)
-	comments.remap_all(s)
-	eq(c.status, "moved", "remap: shifted hunk -> moved")
-	eq(c.line_start, 15, "remap: new line_start after shift")
-	eq(c.line_end, 16, "remap: new line_end after shift")
-
-	-- Remap stage 5: anchored lines gone entirely -> orphaned
-	local gutted = table.concat({
-		"diff --git a/lua/mod.lua b/lua/mod.lua",
-		"index 1111111..2222222 100644",
-		"--- a/lua/mod.lua",
-		"+++ b/lua/mod.lua",
-		"@@ -3,3 +3,3 @@ local function setup()",
-		" local a = 1",
-		"-local b = 2",
-		"+local b = 3",
-		" return b",
-		"",
-	}, "\n")
-	s.files = diff.parse(gutted)
-	s.rows = diff.flatten(s.files)
-	comments.remap_all(s)
-	eq(c.status, "orphaned", "remap: vanished lines -> orphaned")
-	check(#c.snippet > 0, "remap: orphan keeps stale snippet")
-
-	-- Remap stage 1: file missing from diff -> orphaned
-	s.files = diff.parse(FIX_NOEOL)
-	s.rows = diff.flatten(s.files)
-	comments.remap_all(s)
-	eq(c.status, "orphaned", "remap: file gone -> orphaned")
+	local store = require("rv.store")
+	local root, branch = "/tmp/rv-smoke-" .. vim.loop.getpid(), "feat/x"
+	local c = comments.new("m.lua", 3, 5, FILE, "persist me")
+	store.save(root, branch, { base = { rev = "HEAD", label = "HEAD" }, comments = { c }, seen = { ["m.lua"] = "abc" } })
+	local d = store.load(root, branch)
+	eq(d and d.comments[1].body, "persist me", "store: round-trip comment")
+	eq(d and d.seen["m.lua"], "abc", "store: round-trip seen")
+	eq(d and d.base.rev, "HEAD", "store: round-trip base")
+	check(store.path(root, branch):find("/rv2/", 1, true) ~= nil, "store: lives under rv2/")
+	store.save(root, branch, { base = { rev = "HEAD", label = "HEAD" }, comments = {}, seen = {} })
+	d = store.load(root, branch)
+	eq(d and #d.comments, 0, "store: empty comments round-trip")
+	store.delete(root, branch)
+	eq(store.load(root, branch), nil, "store: deleted")
 end
-
--- ---------------------------------------------------------------------------
--- Persistence round-trip (real save/load against a temp state dir)
--- ---------------------------------------------------------------------------
-
-comments.save = real_save
-do
-	local s = make_session(FIX_MODIFIED)
-	local anchor = assert(diff.resolve_span(s.rows, 5, 5))
-	local c = comments.add(s, anchor, "line one\nline two")
-	local loaded = comments.load(s.root, s.branch)
-	check(loaded ~= nil, "persist: draft loads")
-	eq(#loaded.comments, 1, "persist: one comment round-trips")
-	eq(loaded.comments[1].body, "line one\nline two", "persist: multiline body intact")
-	eq(loaded.comments[1].id, c.id, "persist: id intact")
-	eq(loaded.refspec.label, "worktree vs index", "persist: refspec label intact")
-	comments.delete_draft(s.root, s.branch)
-	check(comments.load(s.root, s.branch) == nil, "persist: draft deleted")
-end
-
--- ---------------------------------------------------------------------------
--- Export
--- ---------------------------------------------------------------------------
-
-comments.save = function() end
-do
-	local s = make_session(FIX_MODIFIED)
-	local none, err = render.build(s)
-	check(none == nil and err == "no comments to export", "export: refuses with zero comments")
-
-	local a1 = assert(diff.resolve_span(s.rows, 6, 7))
-	comments.add(s, a1, "multiplication looks wrong\ncheck the spec")
-	local a2 = assert(diff.resolve_span(s.rows, 5, 5))
-	comments.add(s, a2, "old side note")
-
-	local md = assert(render.build(s))
-	check(md:find("## Code review — smoke", 1, true) ~= nil, "export: title")
-	check(md:find("· 1 file changed · 2 comments", 1, true) ~= nil, "export: stats line")
-	check(md:find("### 1. lua/mod.lua:5 (old side)", 1, true) ~= nil, "export: old-side single-line ref")
-	check(md:find("### 2. lua/mod.lua:5-6 (new side)", 1, true) ~= nil, "export: new-side range ref")
-	check(md:find("> multiplication looks wrong\n> check the spec", 1, true) ~= nil, "export: multiline quote")
-	check(md:find("```lua", 1, true) ~= nil, "export: fence language from extension")
-	check(md:find("+ local c = a * b", 1, true) ~= nil, "export: snippet keeps diff markers")
-end
-comments.save = real_save
 
 -- ---------------------------------------------------------------------------
 io.write(("\n%d failure(s)\n"):format(failures))

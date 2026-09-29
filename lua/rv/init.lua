@@ -1,466 +1,772 @@
--- rv: review git diffs, leave comments, export markdown for coding agents.
-local state = require("rv.state")
+-- rv (v2): review changes inside your normal buffers. Leave comments on
+-- lines or ranges while you browse, peek at deleted code inline, export
+-- everything as markdown for a coding agent.
+local session = require("rv.session")
+local comments = require("rv.comments")
+local hunks = require("rv.hunks")
+local decor = require("rv.decor")
+local git = require("rv.git")
+local ui = require("rv.ui")
 
 local M = {}
 
 M.opts = {
-	context_lines = 3,
 	keymaps = true,
-	auto_refresh = true,
-	refresh_debounce_ms = 300,
-	export = { context = 2 },
+	context_lines = 3,
+	refresh_debounce_ms = 150,
+	export = { context = 2, max_snippet_lines = 80 },
 	anchor = { min_ratio = 0.6 },
-	panel_width = 36,
-	max_ts_hunk_lines = 4000,
+	gitsigns = true, -- point gitsigns at the review base while a session runs
+	max_ts_lines = 20000, -- skip treesitter on base files longer than this
 }
 
 local function notify(msg, level)
 	vim.notify("rv: " .. msg, level or vim.log.levels.INFO)
 end
 
+local function plural(n, word)
+	return ("%d %s%s"):format(n, word, n == 1 and "" or "s")
+end
+
 local function define_highlights()
 	local hl = vim.api.nvim_set_hl
-	hl(0, "RvFileHeader", { link = "Title", default = true })
-	hl(0, "RvHunkHeader", { link = "Directory", default = true })
-	hl(0, "RvAddPrefix", { link = "diffAdded", default = true })
-	hl(0, "RvDelPrefix", { link = "diffRemoved", default = true })
+	hl(0, "RvAddNr", { link = "Added", default = true })
+	hl(0, "RvChangeNr", { link = "Changed", default = true })
+	hl(0, "RvDeleteMarker", { link = "Removed", default = true })
+	hl(0, "RvDeletedLine", { link = "DiffDelete", default = true })
+	hl(0, "RvAddedLine", { link = "DiffAdd", default = true })
 	hl(0, "RvCommentSign", { link = "DiagnosticInfo", default = true })
-	hl(0, "RvCommentSignMoved", { link = "WarningMsg", default = true })
-	hl(0, "RvCommentRange", { link = "CursorLine", default = true })
+	hl(0, "RvCommentSignMoved", { link = "DiagnosticWarn", default = true })
+	hl(0, "RvCommentHint", { link = "Comment", default = true })
 	hl(0, "RvCommentBody", { link = "Comment", default = true })
-end
-
--- ---------------------------------------------------------------------------
--- Opening a review
--- ---------------------------------------------------------------------------
-
----Synthesize RvFiles for untracked worktree files so they appear in the
----review alongside the real diff. Binary files get a "binary" status;
----empty files get an "added" status with no hunks; everything else is
----one hunk covering the whole file. Returns {} for non-worktree refspecs.
----@param root string
----@param touches_worktree boolean
----@return RvFile[]
-local function collect_untracked_files(root, touches_worktree)
-	if not touches_worktree then
-		return {}
-	end
-	local git = require("rv.git")
-	local diff = require("rv.diff")
-	local untracked = git.untracked(root)
-	if #untracked == 0 then
-		return {}
-	end
-	local files = {}
-	for _, path in ipairs(untracked) do
-		local lines, noeol, is_binary = git.read_worktree_file(root, path)
-		if is_binary then
-			table.insert(files, {
-				old_path = nil,
-				new_path = path,
-				status = "binary",
-				additions = 0,
-				deletions = 0,
-				hunks = {},
-			})
-		elseif lines == nil then
-			-- read error: skip silently
-		elseif #lines == 0 then
-			table.insert(files, {
-				old_path = nil,
-				new_path = path,
-				status = "added",
-				additions = 0,
-				deletions = 0,
-				hunks = {},
-			})
-		else
-			table.insert(files, diff.synthetic_added(path, lines, noeol))
-		end
-	end
-	return files
-end
-
----@param refspec RvRefspec
----@param root string
-local function open_session(root, refspec)
-	local git = require("rv.git")
-	local diff = require("rv.diff")
-	local comments = require("rv.comments")
-	local view = require("rv.view")
-
-	local text, err = git.diff(root, git.diff_argv(refspec, M.opts.context_lines))
-	if text == nil then
-		notify(err or "git diff failed", vim.log.levels.ERROR)
-		return
-	end
-
-	-- tear down any previous session
-	local old = state.get()
-	if old then
-		if view.is_open(old) then
-			view.close()
-		end
-		view.destroy(old)
-		state.clear()
-	end
-
-	local files = diff.parse(text)
-	local untracked = collect_untracked_files(root, refspec.touches_worktree)
-	if #untracked > 0 then
-		vim.list_extend(files, untracked)
-	end
-
-	if #files == 0 then
-		notify("no changes for `" .. refspec.label .. "`")
-		return
-	end
-
-	local session = {
-		root = root,
-		branch = git.branch(root),
-		refspec = refspec,
-		files = files,
-		rows = diff.flatten(files),
-		comments = {},
-		order = {},
-	}
-
-	-- load draft comments for this repo+branch, then re-anchor them
-	local draft = comments.load(root, session.branch)
-	if draft and #draft.comments > 0 then
-		for _, c in ipairs(draft.comments) do
-			session.comments[c.id] = c
-		end
-		comments.remap_all(session)
-		notify(("restored %d draft comment%s"):format(#draft.comments, #draft.comments == 1 and "" or "s"))
-	end
-
-	state.set(session)
-	view.open_ui(session)
-	view.render(session)
+	hl(0, "RvSeen", { link = "Added", default = true })
 end
 
 local function repo_root()
-	local git = require("rv.git")
 	local dir = vim.fn.expand("%:p:h")
 	if dir == "" or dir:match("^%w+://") then
 		dir = vim.fn.getcwd()
 	end
-	local root = git.root_for(dir) or git.root_for(vim.fn.getcwd())
+	return git.root_for(dir) or git.root_for(vim.fn.getcwd())
+end
+
+---The running session, or nil (with a hint).
+local function need_session()
+	local S = session.current
+	if not S then
+		notify("no review session — <leader>rr to start one", vim.log.levels.WARN)
+	end
+	return S
+end
+
+---The running session, starting one (base from draft, else HEAD) if needed.
+local function ensure_session()
+	if session.current then
+		return session.current
+	end
+	local root = repo_root()
 	if not root then
 		notify("not inside a git repository", vim.log.levels.ERROR)
+		return nil
 	end
-	return root
+	local S = session.start(root)
+	if S then
+		notify(("review started (base %s)"):format(S.base.label))
+	end
+	return S
 end
 
----Open a review. With fargs, parse them as a refspec; without, diff the
----working tree against the index (like plain `git diff`).
----@param fargs string[]|nil
-function M.open(fargs)
-	local git = require("rv.git")
-	local root = repo_root()
-	if not root then
-		return
+---Session + attached state for the current buffer, attaching if needed.
+local function current_buf(S)
+	local buf = vim.api.nvim_get_current_buf()
+	local B = S.bufs[buf] or session.attach(S, buf)
+	if not B then
+		notify("this buffer isn't a reviewable file in " .. vim.fn.fnamemodify(S.root, ":~"), vim.log.levels.WARN)
 	end
-	local refspec, err = git.parse_refspec(fargs)
-	if not refspec then
-		notify(err, vim.log.levels.ERROR)
-		return
-	end
-	open_session(root, refspec)
+	return B
 end
 
----Open the refspec picker, then the review.
-function M.pick()
-	local git = require("rv.git")
-	local ui = require("rv.ui")
-	local root = repo_root()
-	if not root then
+-- ---------------------------------------------------------------------------
+-- Session
+-- ---------------------------------------------------------------------------
+
+function M.toggle()
+	if session.current then
+		local S = session.current
+		session.sync_all(S)
+		local n = vim.tbl_count(S.comments)
+		session.stop()
+		notify(("review stopped — %s kept in the draft"):format(plural(n, "comment")))
 		return
 	end
+	local root = repo_root()
+	if not root then
+		notify("not inside a git repository", vim.log.levels.ERROR)
+		return
+	end
+	local S = session.start(root)
+	if not S then
+		return
+	end
+	local n = vim.tbl_count(S.comments)
+	notify(("review started (base %s, %s changed%s)"):format(
+		S.base.label,
+		plural(#S.files, "file"),
+		n > 0 and (", " .. plural(n, "draft comment") .. " restored") or ""
+	))
+end
 
+---@param base RvBase
+local function use_base(base)
+	if session.current then
+		if session.set_base(session.current, base) then
+			notify(("base is now %s (%s changed)"):format(base.label, plural(#session.current.files, "file")))
+		end
+	else
+		local root = repo_root()
+		if not root then
+			return
+		end
+		local S = session.start(root, base)
+		if S then
+			notify(("review started (base %s)"):format(base.label))
+		end
+	end
+end
+
+function M.pick_base()
+	local root = repo_root()
+	if not root then
+		notify("not inside a git repository", vim.log.levels.ERROR)
+		return
+	end
 	local items = {
-		{ display = "Working tree (unstaged)", value = {} },
-		{ display = "Staged only", value = { "--cached" }, hint = "--cached" },
-		{ display = "All uncommitted", value = { "HEAD" }, hint = "HEAD" },
-		{ display = "Last commit", value = { "HEAD~1..HEAD" }, hint = "HEAD~1..HEAD" },
+		{ display = "Uncommitted changes", hint = "HEAD", value = { rev = "HEAD", label = "HEAD" } },
+		{ display = "Last commit + uncommitted", hint = "HEAD~1", value = { rev = "HEAD~1", label = "HEAD~1" } },
 	}
-	local base = git.default_base(root)
-	if base then
+	local db = git.default_base(root)
+	if db then
 		table.insert(items, {
-			display = "Branch changes",
-			value = { base .. "...HEAD" },
-			hint = base .. "...HEAD",
+			display = "Whole branch",
+			hint = db .. "...",
+			value = { rev = db, merge_base = true, label = db .. "..." },
 		})
 	end
-	table.insert(items, { display = "Type a refspec…", value = "__input__" })
-
+	table.insert(items, { display = "Type a ref…", hint = "e.g. main... or abc123", value = "__input__" })
 	ui.select_list({
-		title = "rv — pick a diff",
+		title = "rv — review against",
 		items = items,
 		on_pick = function(value)
 			if value == "__input__" then
-				vim.ui.input({ prompt = "Diff refspec: " }, function(input)
-					if input and input ~= "" then
-						M.open(vim.split(vim.trim(input), "%s+"))
+				vim.ui.input({ prompt = "Base ref (REF, or REF... for merge-base): " }, function(input)
+					if input and vim.trim(input) ~= "" then
+						use_base(session.parse_base(input))
 					end
 				end)
 			else
-				M.open(value)
+				use_base(value)
 			end
 		end,
 	})
 end
 
----Resume / toggle: from outside the review, jump to it (reattaching or
----rebuilding from a draft as needed); from inside it, jump back to the tab
----you came from.
-function M.resume()
-	local view = require("rv.view")
-	local comments = require("rv.comments")
-	local session = state.get()
-	if session and view.is_open(session)
-		and vim.api.nvim_get_current_tabpage() == session.tab then
-		-- already looking at the review: toggle back to where we came from
-		local ret = session.return_tab
-		if ret and ret ~= session.tab and vim.api.nvim_tabpage_is_valid(ret) then
-			vim.api.nvim_set_current_tabpage(ret)
-		elseif #vim.api.nvim_list_tabpages() > 1 then
-			vim.cmd("tabprevious")
-		else
-			notify("review is the only tab — q closes it")
+---Statusline component: "" when no session is running.
+---@return string
+function M.statusline()
+	local S = session.current
+	if not S then
+		return ""
+	end
+	local seen, total = session.seen_counts(S)
+	local parts = { "rv:" .. S.base.label }
+	local n = vim.tbl_count(S.comments)
+	if n > 0 then
+		table.insert(parts, "✎" .. n)
+	end
+	table.insert(parts, ("✓%d/%d"):format(seen, total))
+	local B = S.bufs[vim.api.nvim_get_current_buf()]
+	if B and S.hashes[B.path] then
+		table.insert(parts, session.is_seen(S, B.path) and "[seen]" or "[unseen]")
+	end
+	return table.concat(parts, " ")
+end
+
+function M.status()
+	local S = session.current
+	local lines = {}
+	local function add(s)
+		table.insert(lines, " " .. s)
+	end
+	if S then
+		session.sync_all(S)
+		session.refresh_files(S)
+		local seen, total = session.seen_counts(S)
+		local stats = require("rv.diff").file_stats(S.files)
+		local attention = 0
+		for _, c in pairs(S.comments) do
+			if c.status ~= "ok" then
+				attention = attention + 1
+			end
 		end
+		add("● Review session ACTIVE")
+		add("")
+		add(("repo      %s  (branch %s)"):format(vim.fn.fnamemodify(S.root, ":~"), S.branch))
+		add(("base      %s  (%s)"):format(S.base.label, S.sha:sub(1, 7)))
+		add(("files     %s changed  +%d −%d  ·  %d seen"):format(total, stats.additions, stats.deletions, seen))
+		add(("comments  %d%s"):format(vim.tbl_count(S.comments),
+			attention > 0 and ("  (%d moved/lost)"):format(attention) or ""))
+		add(("buffers   %d decorated"):format(vim.tbl_count(S.bufs)))
+		add(("draft     %s"):format(vim.fn.fnamemodify(require("rv.store").path(S.root, S.branch), ":~")))
+		add("")
+		add("<leader>rr stop · rb base · rf files · rl comments · re export")
+	else
+		add("○ No review session")
+		local root = repo_root()
+		if root then
+			local branch = git.branch(root)
+			local draft = require("rv.store").load(root, branch)
+			add("")
+			add(("repo      %s  (branch %s)"):format(vim.fn.fnamemodify(root, ":~"), branch))
+			if draft then
+				add(("draft     %s, base %s"):format(plural(#draft.comments, "comment"),
+					draft.base and draft.base.label or "HEAD"))
+			else
+				add("draft     none")
+			end
+		end
+		add("")
+		add("<leader>rr start · <leader>rb start against a chosen base")
+	end
+	ui.info("rv status", lines)
+end
+
+-- ---------------------------------------------------------------------------
+-- Comments
+-- ---------------------------------------------------------------------------
+
+---Comment on the current line / visual range, or edit the comment under
+---the cursor (normal mode).
+---@param visual boolean
+function M.comment(visual)
+	local ls, le
+	if visual then
+		ls, le = vim.fn.line("v"), vim.fn.line(".")
+		if ls > le then
+			ls, le = le, ls
+		end
+		vim.api.nvim_feedkeys(vim.keycode("<Esc>"), "nx", false)
+	else
+		ls = vim.fn.line(".")
+		le = ls
+	end
+	local S = ensure_session()
+	if not S then
 		return
 	end
-	if session then
-		if view.reattach(session) ~= false then
+	local B = current_buf(S)
+	if not B then
+		return
+	end
+	session.sync(S, B)
+	local existing = not visual and comments.at_line(S.comments, B.path, ls)[1] or nil
+	local title = existing
+		and ("edit comment · %s:%d"):format(B.path, existing.line_start)
+		or (ls == le and ("%s:%d"):format(B.path, ls) or ("%s:%d-%d"):format(B.path, ls, le))
+	ui.comment_editor({ title = title, initial = existing and existing.body or "" }, function(body)
+		if not session.current or session.current ~= S then
+			return
+		end
+		if existing then
+			if body == "" then
+				session.delete_comment(S, existing.id)
+			else
+				session.update_comment(S, existing.id, body)
+			end
+		elseif body ~= "" then
+			session.add_comment(S, B, ls, le, body)
+		end
+	end)
+end
+
+function M.delete_comment()
+	local S = need_session()
+	local B = S and current_buf(S)
+	if not B then
+		return
+	end
+	session.sync(S, B)
+	local c = comments.at_line(S.comments, B.path, vim.fn.line("."))[1]
+	if not c then
+		notify("no comment on this line")
+		return
+	end
+	session.delete_comment(S, c.id)
+	notify("comment deleted")
+end
+
+function M.toggle_bodies()
+	local S = need_session()
+	if not S then
+		return
+	end
+	S.show_bodies = not S.show_bodies
+	session.redraw_all(S)
+end
+
+---@param delta 1|-1
+function M.jump_comment(delta)
+	local S = need_session()
+	if not S then
+		return
+	end
+	session.sync_all(S)
+	local B = S.bufs[vim.api.nvim_get_current_buf()]
+	local path = B and B.path or ""
+	local lnum = vim.fn.line(".")
+	local list = comments.sorted(S.comments)
+	local target
+	if delta > 0 then
+		for _, c in ipairs(list) do
+			if c.file > path or (c.file == path and c.line_start > lnum) then
+				target = c
+				break
+			end
+		end
+	else
+		for i = #list, 1, -1 do
+			local c = list[i]
+			if c.file < path or (c.file == path and c.line_start < lnum) then
+				target = c
+				break
+			end
+		end
+	end
+	if not target then
+		notify(delta > 0 and "no more comments" or "no earlier comments")
+		return
+	end
+	M.jump_to(target.file, target.line_start)
+end
+
+---Open a repo file (if needed) and put the cursor on a line.
+---@param path string
+---@param lnum integer
+function M.jump_to(path, lnum)
+	local S = session.current
+	if not S then
+		return
+	end
+	local B = S.bufs[vim.api.nvim_get_current_buf()]
+	if not B or B.path ~= path then
+		vim.cmd.edit(vim.fn.fnameescape(S.root .. "/" .. path))
+	end
+	local lc = vim.api.nvim_buf_line_count(0)
+	vim.api.nvim_win_set_cursor(0, { math.max(1, math.min(lnum, lc)), 0 })
+	vim.cmd("normal! zv")
+end
+
+function M.list_comments()
+	local S = session.current
+	if S then
+		session.sync_all(S)
+	else
+		S = ensure_session()
+		if not S then
 			return
 		end
 	end
+	local list = comments.sorted(S.comments)
+	if #list == 0 then
+		notify("no comments yet — <leader>rc on a line", vim.log.levels.WARN)
+		return
+	end
+	local items = {}
+	for _, c in ipairs(list) do
+		table.insert(items, { comment = c, abs = S.root .. "/" .. c.file })
+	end
+	require("rv.picker").comments(items, function(it)
+		M.jump_to(it.comment.file, it.comment.line_start)
+	end, function(it)
+		session.delete_comment(S, it.comment.id)
+	end)
+end
+
+-- ---------------------------------------------------------------------------
+-- Hunks
+-- ---------------------------------------------------------------------------
+
+---@param delta 1|-1
+function M.jump_hunk(delta)
+	local S = need_session()
+	local B = S and current_buf(S)
+	if not B then
+		return
+	end
+	local lc = vim.api.nvim_buf_line_count(B.buf)
+	local lnum = vim.fn.line(".")
+	local target
+	for i = (delta > 0 and 1 or #B.hunks), (delta > 0 and #B.hunks or 1), delta do
+		local l = hunks.anchor_line(B.hunks[i], lc)
+		if (delta > 0 and l > lnum) or (delta < 0 and l < lnum) then
+			target = l
+			break
+		end
+	end
+	if not target then
+		notify(#B.hunks == 0 and "no changes in this file" or (delta > 0 and "no more changes" or "no earlier changes"))
+		return
+	end
+	vim.cmd("normal! m'")
+	vim.api.nvim_win_set_cursor(0, { target, 0 })
+	vim.cmd("normal! zv")
+end
+
+---Toggle inline display of the deleted base lines for the hunk at the
+---cursor.
+function M.toggle_expand()
+	local S = need_session()
+	local B = S and current_buf(S)
+	if not B then
+		return
+	end
+	local h = hunks.at_line(B.hunks, vim.fn.line("."), vim.api.nvim_buf_line_count(B.buf))
+	if not h then
+		notify("no change on this line")
+		return
+	end
+	local key = hunks.key(h)
+	if B.expand_all then
+		-- collapsing one hunk out of "expand all": materialize the rest
+		B.expand_all = false
+		for _, other in ipairs(B.hunks) do
+			B.expanded[hunks.key(other)] = true
+		end
+	end
+	B.expanded[key] = not B.expanded[key] or nil
+	decor.draw_hunks(B)
+end
+
+---Toggle inline display for every hunk in the buffer.
+function M.toggle_expand_all()
+	local S = need_session()
+	local B = S and current_buf(S)
+	if not B then
+		return
+	end
+	local any = B.expand_all or next(B.expanded) ~= nil
+	B.expand_all = not any
+	B.expanded = {}
+	decor.draw_hunks(B)
+end
+
+-- ---------------------------------------------------------------------------
+-- Files / seen
+-- ---------------------------------------------------------------------------
+
+function M.files()
+	local S = ensure_session()
+	if not S then
+		return
+	end
+	session.sync_all(S)
+	session.refresh_files(S)
+	if #S.files == 0 then
+		notify("no changes vs " .. S.base.label)
+		return
+	end
+	local counts = {}
+	for _, c in pairs(S.comments) do
+		counts[c.file] = (counts[c.file] or 0) + 1
+	end
+	local items = {}
+	local diff = require("rv.diff")
+	for _, f in ipairs(S.files) do
+		local path = diff.display_path(f)
+		table.insert(items, {
+			path = path,
+			file = f,
+			seen = session.is_seen(S, path),
+			n_comments = counts[path] or 0,
+		})
+	end
+	require("rv.picker").files(items, S.root, function(it)
+		if it.file.status == "deleted" then
+			notify(it.path .. " was deleted — nothing to open")
+			return
+		end
+		local first = it.file.hunks[1]
+		M.jump_to(it.path, first and math.max(1, first.new_start) or 1)
+	end)
+end
+
+function M.toggle_seen()
+	local S = need_session()
+	local B = S and current_buf(S)
+	if not B then
+		return
+	end
+	local state = session.toggle_seen(S, B.path)
+	if state == nil then
+		notify(B.path .. " has no changes vs " .. S.base.label .. " (on disk)")
+	else
+		local seen, total = session.seen_counts(S)
+		notify(("%s marked %s (%d/%d seen)"):format(B.path, state and "seen" or "unseen", seen, total))
+	end
+end
+
+-- ---------------------------------------------------------------------------
+-- Export / discard
+-- ---------------------------------------------------------------------------
+
+---Session to export from: the live one, or a transient one built from
+---this repo's draft.
+local function export_session()
+	local S = session.current
+	if S then
+		session.sync_all(S)
+		return S
+	end
 	local root = repo_root()
 	if not root then
-		return
+		return nil
 	end
-	local git = require("rv.git")
-	local draft = comments.load(root, git.branch(root))
-	if draft then
-		open_session(root, draft.refspec)
-	else
-		notify("nothing to resume — start with <leader>rr or :Rv")
+	local branch = git.branch(root)
+	local draft = require("rv.store").load(root, branch)
+	if not draft then
+		return nil
 	end
+	local base = draft.base or session.DEFAULT_BASE
+	local sha = session.resolve(root, base)
+	if not sha then
+		return nil
+	end
+	local cs = {}
+	for _, c in ipairs(draft.comments) do
+		cs[c.id] = c
+	end
+	return { root = root, branch = branch, base = base, sha = sha, comments = cs, bufs = {} }
 end
-
----Re-run the diff for the current session and re-render, keeping comments
----anchored and the cursor in place.
-function M.refresh()
-	local git = require("rv.git")
-	local diff = require("rv.diff")
-	local comments = require("rv.comments")
-	local view = require("rv.view")
-	local session = state.get()
-	if not session then
-		return
-	end
-	local text = git.diff(session.root, git.diff_argv(session.refspec, M.opts.context_lines))
-	if text == nil then
-		return
-	end
-	session.files = diff.parse(text)
-	local untracked = collect_untracked_files(session.root, session.refspec.touches_worktree)
-	if #untracked > 0 then
-		vim.list_extend(session.files, untracked)
-	end
-	session.rows = diff.flatten(session.files)
-	comments.remap_all(session)
-	if view.is_open(session) then
-		local v
-		vim.api.nvim_win_call(session.diff_win, function()
-			v = vim.fn.winsaveview()
-		end)
-		view.render(session)
-		vim.api.nvim_win_call(session.diff_win, function()
-			v.lnum = math.min(v.lnum, math.max(1, #session.rows))
-			vim.fn.winrestview(v)
-		end)
-	end
-end
-
--- ---------------------------------------------------------------------------
--- Export / list
--- ---------------------------------------------------------------------------
 
 function M.export()
-	local render = require("rv.render")
-	local session = state.get()
-	if not session then
-		notify("no active review — start with <leader>rr or resume with <leader>rR", vim.log.levels.WARN)
+	local S = export_session()
+	if not S then
+		notify("nothing to export — no session or draft here", vim.log.levels.WARN)
 		return
 	end
-	local md, err = render.build(session)
+	local md, err = require("rv.render").build(S)
 	if not md then
 		notify(err, vim.log.levels.WARN)
 		return
 	end
 	vim.fn.setreg("+", md)
-	local n = require("rv.comments").count(session)
-	notify(("%d comment%s copied to clipboard as markdown"):format(n, n == 1 and "" or "s"))
+	notify(plural(vim.tbl_count(S.comments), "comment") .. " copied to clipboard as markdown")
 end
 
-function M.list_comments()
-	local comments = require("rv.comments")
-	local view = require("rv.view")
-	local ui = require("rv.ui")
-	local session = state.get()
-	if not session then
-		notify("no active review", vim.log.levels.WARN)
-		return
-	end
-	local ids = comments.sorted_ids(session)
-	if #ids == 0 then
-		notify("no comments yet — press c on a diff line", vim.log.levels.WARN)
-		return
-	end
-	local items = {}
-	for _, id in ipairs(ids) do
-		local c = session.comments[id]
-		local loc = c.line_start == c.line_end and tostring(c.line_start)
-			or ("%d-%d"):format(c.line_start, c.line_end)
-		local first = vim.split(c.body, "\n", { plain = true })[1]
-		local marker = c.status == "ok" and "" or (" [" .. c.status .. "]")
-		table.insert(items, {
-			display = ("%s:%s%s — %s"):format(c.file, loc, marker, first),
-			value = id,
-		})
-	end
-	ui.select_list({
-		title = ("rv — %d comment%s"):format(#ids, #ids == 1 and "" or "s"),
-		items = items,
-		footer = "<CR> jump · dd delete · q close",
-		on_pick = function(id)
-			view.jump_to_comment(id)
-		end,
-		on_delete = function(id)
-			comments.delete(session, id)
-			view.render_comments(session)
-			return true
-		end,
-	})
-end
-
----Discard all comments for the current review (or this repo+branch's
----draft when no review is open). Asks for confirmation unless
----opts.force is set.
+---Discard all comments and seen marks for this repo + branch.
 ---@param opts { force: boolean }|nil
 function M.discard(opts)
-	local comments = require("rv.comments")
-	local view = require("rv.view")
-	local session = state.get()
-
+	local store = require("rv.store")
+	local S = session.current
 	local root, branch, n
-	if session then
-		root, branch = session.root, session.branch
-		n = comments.count(session)
+	if S then
+		root, branch, n = S.root, S.branch, vim.tbl_count(S.comments)
 	else
 		root = repo_root()
 		if not root then
 			return
 		end
-		branch = require("rv.git").branch(root)
-		local draft = comments.load(root, branch)
+		branch = git.branch(root)
+		local draft = store.load(root, branch)
 		n = draft and #draft.comments or 0
 	end
-	if n == 0 then
-		notify("no comments to discard for " .. branch)
-		return
-	end
-
 	if not (opts and opts.force) then
 		local choice = vim.fn.confirm(
-			("Discard %d comment%s for %s?"):format(n, n == 1 and "" or "s", branch),
+			("Discard %s and seen marks for %s?"):format(plural(n, "comment"), branch),
 			"&Discard\n&Cancel", 2
 		)
 		if choice ~= 1 then
 			return
 		end
 	end
-
-	comments.delete_draft(root, branch)
-	if session then
-		for id in pairs(session.comments) do
-			session.comments[id] = nil
+	if S then
+		for id in pairs(S.comments) do
+			session.delete_comment(S, id)
 		end
-		if view.is_open(session) then
-			view.render_comments(session)
-		end
+		S.seen = {}
+		session.save(S)
+		pcall(vim.cmd.redrawstatus)
+	else
+		store.delete(root, branch)
 	end
-	notify(("discarded %d comment%s"):format(n, n == 1 and "" or "s"))
+	notify(("discarded %s"):format(plural(n, "comment")))
 end
 
 -- ---------------------------------------------------------------------------
 -- Setup
 -- ---------------------------------------------------------------------------
 
-local refresh_generation = 0
+local function buffer_keymaps(buf)
+	local function map(lhs, rhs, desc)
+		vim.keymap.set("n", lhs, rhs, { buffer = buf, silent = true, desc = "Review: " .. desc })
+	end
+	map("]h", function() M.jump_hunk(1) end, "next change")
+	map("[h", function() M.jump_hunk(-1) end, "previous change")
+	map("]r", function() M.jump_comment(1) end, "next comment")
+	map("[r", function() M.jump_comment(-1) end, "previous comment")
+end
+
+local function clear_buffer_keymaps(buf)
+	for _, lhs in ipairs({ "]h", "[h", "]r", "[r" }) do
+		pcall(vim.keymap.del, "n", lhs, { buffer = buf })
+	end
+end
+
+local timers = {}
+
+local function debounced_refresh(buf)
+	local S = session.current
+	if not S or not S.bufs[buf] then
+		return
+	end
+	if timers[buf] then
+		timers[buf]:stop()
+	else
+		timers[buf] = vim.loop.new_timer()
+	end
+	timers[buf]:start(M.opts.refresh_debounce_ms, 0, vim.schedule_wrap(function()
+		local cur = session.current
+		if cur and cur.bufs[buf] then
+			session.refresh(cur, cur.bufs[buf])
+		end
+	end))
+end
+
+local last_base_check = 0
 
 function M.setup(opts)
 	M.opts = vim.tbl_deep_extend("force", M.opts, opts or {})
-	require("rv.comments").opts.min_ratio = M.opts.anchor.min_ratio
-	require("rv.comments").opts.export_context = M.opts.export.context
-	require("rv.view").opts.panel_width = M.opts.panel_width
-	require("rv.hl").opts.max_hunk_lines = M.opts.max_ts_hunk_lines
+	comments.opts.min_ratio = M.opts.anchor.min_ratio
+	session.opts.context_lines = M.opts.context_lines
+	session.opts.gitsigns = M.opts.gitsigns
+	require("rv.render").opts.context = M.opts.export.context
+	require("rv.render").opts.max_snippet_lines = M.opts.export.max_snippet_lines
+	require("rv.hl").opts.max_lines = M.opts.max_ts_lines
+
+	session.on_attach = M.opts.keymaps and buffer_keymaps or nil
+	session.on_detach = M.opts.keymaps and clear_buffer_keymaps or nil
 
 	define_highlights()
-
 	local group = vim.api.nvim_create_augroup("rv", { clear = true })
-
-	vim.api.nvim_create_autocmd("ColorScheme", {
-		group = group,
-		callback = define_highlights,
-	})
-
-	if M.opts.auto_refresh then
-		vim.api.nvim_create_autocmd("BufWritePost", {
-			group = group,
-			callback = function(ev)
-				local session = state.get()
-				if not session or not session.refspec.touches_worktree then
-					return
-				end
-				local path = vim.api.nvim_buf_get_name(ev.buf)
-				if path == "" or not vim.startswith(path, session.root .. "/") then
-					return
-				end
-				refresh_generation = refresh_generation + 1
-				local gen = refresh_generation
-				vim.defer_fn(function()
-					if gen == refresh_generation and state.get() == session then
-						M.refresh()
-					end
-				end, M.opts.refresh_debounce_ms)
-			end,
-		})
+	local function au(events, fn)
+		vim.api.nvim_create_autocmd(events, { group = group, callback = fn })
 	end
 
-	vim.api.nvim_create_autocmd("VimLeavePre", {
-		group = group,
-		callback = function()
-			local session = state.get()
-			if session and require("rv.comments").count(session) > 0 then
-				require("rv.comments").save(session)
+	au("ColorScheme", function()
+		define_highlights()
+		require("rv.hl").clear_cache()
+	end)
+	au("BufReadPost", function(ev)
+		local S = session.current
+		if S then
+			session.reloaded(S, ev.buf)
+		end
+	end)
+	au("FileChangedShellPost", function(ev)
+		local S = session.current
+		if S and S.bufs[ev.buf] then
+			session.reloaded(S, ev.buf)
+		end
+	end)
+	au("BufEnter", function(ev)
+		local S = session.current
+		if not S then
+			return
+		end
+		session.attach(S, ev.buf)
+		-- cheap: notice commits made from a terminal inside nvim
+		local now = vim.loop.now()
+		if now - last_base_check > 3000 then
+			last_base_check = now
+			local sha = session.resolve(S.root, S.base)
+			if sha and sha ~= S.sha then
+				session.check_base(S)
 			end
+		end
+	end)
+	au({ "TextChanged", "TextChangedI" }, function(ev)
+		debounced_refresh(ev.buf)
+	end)
+	au("BufWritePost", function(ev)
+		local S = session.current
+		if S and S.bufs[ev.buf] then
+			session.refresh(S, S.bufs[ev.buf])
+			session.refresh_files(S)
+			pcall(vim.cmd.redrawstatus)
+		end
+	end)
+	au("FocusGained", function()
+		local S = session.current
+		if S then
+			session.check_base(S)
+		end
+	end)
+	au("BufUnload", function(ev)
+		local S = session.current
+		if S and S.bufs[ev.buf] then
+			session.detach(S, ev.buf)
+			session.save(S)
+		end
+		if timers[ev.buf] then
+			timers[ev.buf]:stop()
+			timers[ev.buf]:close()
+			timers[ev.buf] = nil
+		end
+	end)
+	au("VimLeavePre", function()
+		local S = session.current
+		if S then
+			session.sync_all(S)
+			session.save(S)
+		end
+	end)
+
+	vim.api.nvim_create_user_command("Rv", function(cmd)
+		if #cmd.fargs == 0 then
+			M.toggle()
+		else
+			use_base(session.parse_base(table.concat(cmd.fargs, " ")))
+		end
+	end, {
+		nargs = "?",
+		desc = "rv: toggle review session, or start/rebase it on REF (REF... = merge-base)",
+		complete = function()
+			return git.complete_refs()
 		end,
 	})
+	vim.api.nvim_create_user_command("RvStatus", M.status, { desc = "rv: session status" })
+	vim.api.nvim_create_user_command("RvExport", M.export, { desc = "rv: export comments" })
+	vim.api.nvim_create_user_command("RvDiscard", function(cmd)
+		M.discard({ force = cmd.bang })
+	end, { bang = true, desc = "rv: discard comments + seen marks (! skips confirm)" })
 
 	if M.opts.keymaps then
-		local kmap = function(lhs, rhs, desc)
-			vim.keymap.set("n", lhs, rhs, { silent = true, desc = desc })
+		local function map(mode, lhs, rhs, desc)
+			vim.keymap.set(mode, lhs, rhs, { silent = true, desc = "Review: " .. desc })
 		end
-		kmap("<leader>rr", M.pick, "Review: open (pick diff)")
-		kmap("<leader>rR", M.resume, "Review: toggle / resume")
-		kmap("<leader>re", M.export, "Review: export comments to clipboard")
-		kmap("<leader>rc", M.list_comments, "Review: list comments")
-		kmap("<leader>rd", M.discard, "Review: discard all comments")
+		map("n", "<leader>rr", M.toggle, "start / stop session")
+		map("n", "<leader>rS", M.status, "session status")
+		map("n", "<leader>rb", M.pick_base, "choose base")
+		map("n", "<leader>rc", function() M.comment(false) end, "comment (or edit)")
+		map("x", "<leader>rc", function() M.comment(true) end, "comment on range")
+		map("n", "<leader>rx", M.delete_comment, "delete comment")
+		map("n", "<leader>ri", M.toggle_expand, "show deleted lines (hunk)")
+		map("n", "<leader>rI", M.toggle_expand_all, "show deleted lines (buffer)")
+		map("n", "<leader>rh", M.toggle_bodies, "toggle comment bodies")
+		map("n", "<leader>rf", M.files, "changed files")
+		map("n", "<leader>rv", M.toggle_seen, "toggle file seen")
+		map("n", "<leader>rl", M.list_comments, "list comments")
+		map("n", "<leader>re", M.export, "export comments")
+		map("n", "<leader>rD", M.discard, "discard comments")
 	end
 end
 

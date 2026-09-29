@@ -1,4 +1,4 @@
--- Pure unified-diff parsing and row flattening. No vim UI dependencies
+-- Pure unified-diff parsing (changed-file list, seen hashes). No vim UI dependencies
 -- beyond vim.split/vim.list_extend, so everything here runs headless.
 local M = {}
 
@@ -25,14 +25,6 @@ local M = {}
 ---@field deletions integer
 ---@field hunks RvHunk[]
 
----@class RvRow
----@field kind "file-header"|"hunk-header"|"note"|"context"|"add"|"del"
----@field file_idx integer
----@field hunk_idx integer|nil
----@field old_lineno integer|nil
----@field new_lineno integer|nil
----@field marker " "|"+"|"-"|""
----@field text string
 
 local function strip_cr(s)
 	return (s:gsub("\r$", ""))
@@ -242,244 +234,45 @@ function M.display_path(file)
 	return file.new_path or file.old_path or "?"
 end
 
-local function file_header_text(file)
-	local stats = ("+%d −%d"):format(file.additions, file.deletions)
-	local name
-	if file.status == "renamed" and file.old_path ~= file.new_path then
-		name = ("%s → %s"):format(file.old_path, file.new_path)
-	else
-		name = M.display_path(file)
-	end
-	return ("── %s  (%s, %s) ──"):format(name, file.status, stats)
-end
-
----Flatten files into render rows; rows[i] corresponds to buffer line i.
----@param files RvFile[]
----@return RvRow[]
-function M.flatten(files)
-	local rows = {}
-	for fi, file in ipairs(files) do
-		table.insert(rows, {
-			kind = "file-header",
-			file_idx = fi,
-			marker = "",
-			text = file_header_text(file),
-		})
-		if file.status == "binary" then
-			table.insert(rows, { kind = "note", file_idx = fi, marker = "", text = "  (binary file)" })
-		elseif file.status == "mode" then
-			table.insert(rows, { kind = "note", file_idx = fi, marker = "", text = "  (mode change only)" })
-		elseif #file.hunks == 0 and file.status == "added" then
-			table.insert(rows, { kind = "note", file_idx = fi, marker = "", text = "  (empty file)" })
-		end
-		for hi, hunk in ipairs(file.hunks) do
-			local header = ("@@ -%d,%d +%d,%d @@"):format(
-				hunk.old_start, hunk.old_count, hunk.new_start, hunk.new_count
-			)
-			if hunk.section ~= "" then
-				header = header .. " " .. hunk.section
-			end
-			table.insert(rows, {
-				kind = "hunk-header",
-				file_idx = fi,
-				hunk_idx = hi,
-				marker = "",
-				text = header,
-			})
-			for _, dl in ipairs(hunk.lines) do
-				table.insert(rows, {
-					kind = dl.kind,
-					file_idx = fi,
-					hunk_idx = hi,
-					old_lineno = dl.old_lineno,
-					new_lineno = dl.new_lineno,
-					marker = dl.kind == "add" and "+" or dl.kind == "del" and "-" or " ",
-					text = dl.text,
-				})
-			end
-		end
-		if fi < #files then
-			table.insert(rows, { kind = "note", file_idx = fi, marker = "", text = "" })
-		end
-	end
-	return rows
-end
-
----Buffer line string for a row.
----@param row RvRow
+---Hash of a file's change content (not its line numbers), so edits
+---elsewhere in the repo don't disturb it but any change to this file's
+---diff does. Used to reset "seen" marks.
+---@param file RvFile
 ---@return string
-function M.render_line(row)
-	if row.kind == "context" or row.kind == "add" or row.kind == "del" then
-		return row.marker .. " " .. row.text
-	end
-	return row.text
-end
-
-local COMMENTABLE = { context = true, add = true, del = true }
-
----@param row RvRow
----@return boolean
-function M.is_commentable(row)
-	return COMMENTABLE[row.kind] == true
-end
-
----Which side a code row belongs to.
----@param row RvRow
----@return "new"|"old"|"both"|nil
-function M.side_of(row)
-	if row.kind == "context" then
-		return "both"
-	elseif row.kind == "add" then
-		return "new"
-	elseif row.kind == "del" then
-		return "old"
-	end
-	return nil
-end
-
----@class RvAnchor
----@field file_idx integer
----@field side "new"|"old"
----@field line_start integer
----@field line_end integer
----@field row_start integer buffer rows the anchor resolved to
----@field row_end integer
----@field clamped boolean selection was truncated at a file boundary
-
----Resolve a buffer-row span [rs, re] into a comment anchor.
----@param rows RvRow[]
----@param rs integer
----@param re integer
----@return RvAnchor|nil, string|nil
-function M.resolve_span(rows, rs, re)
-	if rs > re then
-		rs, re = re, rs
-	end
-	rs = math.max(1, rs)
-	re = math.min(#rows, re)
-
-	-- trim non-commentable edges
-	while rs <= re and not M.is_commentable(rows[rs]) do
-		rs = rs + 1
-	end
-	while re >= rs and not M.is_commentable(rows[re]) do
-		re = re - 1
-	end
-	if rs > re then
-		return nil, "no commentable diff lines in selection"
-	end
-
-	-- clamp at file boundaries: keep only rows of the first file in the span
-	local file_idx = rows[rs].file_idx
-	local clamped = false
-	local last = rs
-	for r = rs, re do
-		local row = rows[r]
-		if row.file_idx ~= file_idx then
-			clamped = true
-			break
-		end
-		if M.is_commentable(row) then
-			last = r
+function M.content_hash(file)
+	local parts = { file.status, file.old_path or "", file.new_path or "" }
+	for _, hunk in ipairs(file.hunks) do
+		for _, dl in ipairs(hunk.lines) do
+			if dl.kind ~= "context" then
+				table.insert(parts, (dl.kind == "add" and "+" or "-") .. dl.text)
+			end
 		end
 	end
-	re = last
-
-	-- side = majority among exclusive-side rows; tie -> new
-	local adds, dels = 0, 0
-	for r = rs, re do
-		local k = rows[r].kind
-		if k == "add" then
-			adds = adds + 1
-		elseif k == "del" then
-			dels = dels + 1
-		end
-	end
-	local side = (dels > adds) and "old" or "new"
-
-	-- line range on the chosen side (context rows carry both linenos)
-	local lo, hi
-	for r = rs, re do
-		local row = rows[r]
-		local ln = (side == "new") and row.new_lineno or row.old_lineno
-		if ln then
-			lo = math.min(lo or ln, ln)
-			hi = math.max(hi or ln, ln)
-		end
-	end
-	if not lo then
-		return nil, "selection has no lines on the " .. side .. " side"
-	end
-
-	return {
-		file_idx = file_idx,
-		side = side,
-		line_start = lo,
-		line_end = hi,
-		row_start = rs,
-		row_end = re,
-		clamped = clamped,
-	}
+	return vim.fn.sha256(table.concat(parts, "\n"))
 end
 
----Marker-prefixed snippet lines for export: the rows anchored by
----[row_start,row_end] padded with `pad` commentable rows on each side
----(same file only).
----@param rows RvRow[]
----@param row_start integer
----@param row_end integer
----@param pad integer
----@param max_lines integer|nil
+---Unified diff text for one file (for previews).
+---@param file RvFile
 ---@return string[]
-function M.slice_snippet(rows, row_start, row_end, pad, max_lines)
-	local file_idx = rows[row_start] and rows[row_start].file_idx
-	if not file_idx then
-		return {}
-	end
-	local s, e = row_start, row_end
-	local added = 0
-	local r = row_start - 1
-	while r >= 1 and added < pad and rows[r].file_idx == file_idx do
-		if M.is_commentable(rows[r]) then
-			s = r
-			added = added + 1
-		elseif rows[r].kind == "file-header" then
-			break
-		end
-		r = r - 1
-	end
-	added = 0
-	r = row_end + 1
-	while r <= #rows and added < pad and rows[r].file_idx == file_idx do
-		if M.is_commentable(rows[r]) then
-			e = r
-			added = added + 1
-		elseif rows[r].kind == "file-header" then
-			break
-		end
-		r = r + 1
-	end
-
+function M.unified_lines(file)
 	local out = {}
-	for i = s, e do
-		local row = rows[i]
-		if M.is_commentable(row) then
-			table.insert(out, row.marker .. " " .. row.text)
-		end
+	if file.status == "renamed" and file.old_path ~= file.new_path then
+		table.insert(out, ("renamed: %s → %s"):format(file.old_path, file.new_path))
 	end
-	max_lines = max_lines or 40
-	if #out > max_lines then
-		local head = math.ceil(max_lines / 2)
-		local tail = max_lines - head - 1
-		local trimmed = {}
-		for i = 1, head do
-			trimmed[i] = out[i]
+	if file.status == "binary" then
+		table.insert(out, "(binary file)")
+	elseif #file.hunks == 0 then
+		table.insert(out, file.status == "added" and "(empty file)" or "(no content changes)")
+	end
+	for _, h in ipairs(file.hunks) do
+		table.insert(out, ("@@ -%d,%d +%d,%d @@%s"):format(
+			h.old_start, h.old_count, h.new_start, h.new_count,
+			(h.section or "") ~= "" and (" " .. h.section) or ""
+		))
+		for _, dl in ipairs(h.lines) do
+			local m = dl.kind == "add" and "+" or (dl.kind == "del" and "-" or " ")
+			table.insert(out, m .. dl.text)
 		end
-		table.insert(trimmed, "  …")
-		for i = #out - tail + 1, #out do
-			table.insert(trimmed, out[i])
-		end
-		out = trimmed
 	end
 	return out
 end
