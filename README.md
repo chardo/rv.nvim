@@ -1,4 +1,4 @@
-# rv.nvim (v2 — in-buffer review)
+# rv.nvim
 
 Review changes **inside your normal buffers**. Browse the codebase the way
 you do when editing — telescope, `gd`, `<S-l>`, whatever — while rv marks
@@ -8,9 +8,7 @@ markdown blob to the clipboard, ready to paste into a coding agent.
 
 Zero dependencies (telescope and gitsigns are used when present).
 
-> v1 (the dedicated tab-based diff view) lives on `main` in `~/rv`.
-> `RV1=1 nvim` loads it instead. Drafts are stored separately, so the two
-> don't share comments.
+The canonical local source is `~/rv`, loaded as `rv` in Neovim.
 
 ## Requirements
 
@@ -22,7 +20,7 @@ Zero dependencies (telescope and gitsigns are used when present).
 
 ```lua
 {
-	dir = vim.fn.expand("~/rv2"),
+	dir = vim.fn.expand("~/rv"),
 	name = "rv",
 	lazy = false,
 	config = function()
@@ -84,6 +82,13 @@ Commenting starts a session if none is running. In the comment editor:
 `<C-s>` saves, `<Esc>` cancels; saving an empty body deletes the comment.
 
 Commands: `:Rv [base]`, `:RvStatus`, `:RvExport`, `:RvDiscard[!]`.
+
+The changed-files picker opens from the session's cached list, then refreshes
+in the background without resetting your search or selected file. If it starts
+a new session, the list fills after the initial scan. Returning focus to Neovim
+and saving a reviewed buffer also refresh the list in the background. A failed
+refresh keeps the previous list and reports the error. Marking a file seen still
+checks its current changes on disk before recording the mark.
 
 ## What you see
 
@@ -189,5 +194,10 @@ Highlight groups (all `default = true` links, override freely):
 
 ```sh
 nvim --headless -l scripts/smoke.lua   # unit tests (hunks, anchoring, snippets, store)
+nvim --headless -u NONE -l scripts/async.lua # async refresh + fallback picker regressions
 ./scripts/e2e.sh                       # end-to-end in a sandbox repo
 ```
+
+To exercise Telescope's live picker refresh too, run `scripts/async.lua` with
+`RV_TELESCOPE` and `RV_PLENARY` set to those plugins' directories. Use a temporary
+`XDG_STATE_HOME` when running the Lua test scripts to keep test drafts separate.

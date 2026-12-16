@@ -1,4 +1,4 @@
--- rv (v2): review changes inside your normal buffers. Leave comments on
+-- rv: review changes inside your normal buffers. Leave comments on
 -- lines or ranges while you browse, peek at deleted code inline, export
 -- everything as markdown for a coding agent.
 local session = require("rv.session")
@@ -61,7 +61,7 @@ local function need_session()
 end
 
 ---The running session, starting one (base from draft, else HEAD) if needed.
-local function ensure_session()
+local function ensure_session(defer_files)
 	if session.current then
 		return session.current
 	end
@@ -70,7 +70,7 @@ local function ensure_session()
 		notify("not inside a git repository", vim.log.levels.ERROR)
 		return nil
 	end
-	local S = session.start(root)
+	local S = session.start(root, nil, defer_files)
 	if S then
 		notify(("review started (base %s)"):format(S.base.label))
 	end
@@ -464,17 +464,7 @@ end
 -- Files / seen
 -- ---------------------------------------------------------------------------
 
-function M.files()
-	local S = ensure_session()
-	if not S then
-		return
-	end
-	session.sync_all(S)
-	session.refresh_files(S)
-	if #S.files == 0 then
-		notify("no changes vs " .. S.base.label)
-		return
-	end
+local function file_items(S)
 	local counts = {}
 	for _, c in pairs(S.comments) do
 		counts[c.file] = (counts[c.file] or 0) + 1
@@ -490,7 +480,19 @@ function M.files()
 			n_comments = counts[path] or 0,
 		})
 	end
-	require("rv.picker").files(items, S.root, function(it)
+	return items
+end
+
+function M.files()
+	local S = ensure_session(true)
+	if not S then
+		return
+	end
+	session.sync_all(S)
+	local update, buf = require("rv.picker").files(file_items(S), S.root, function(it)
+		if session.current ~= S then
+			return
+		end
 		if it.file.status == "deleted" then
 			notify(it.path .. " was deleted — nothing to open")
 			return
@@ -498,6 +500,27 @@ function M.files()
 		local first = it.file.hunks[1]
 		M.jump_to(it.path, first and math.max(1, first.new_start) or 1)
 	end)
+	local listener = vim.api.nvim_create_autocmd("User", {
+		pattern = "RvSessionChanged",
+		callback = function()
+			if session.current ~= S then
+				update(nil)
+			elseif not S.loading and #S.files == 0 then
+				update(nil)
+				notify("no changes vs " .. S.base.label)
+			else
+				update(file_items(S))
+			end
+		end,
+	})
+	vim.api.nvim_create_autocmd("BufWipeout", {
+		buffer = buf,
+		once = true,
+		callback = function()
+			vim.api.nvim_del_autocmd(listener)
+		end,
+	})
+	session.check_base(S)
 end
 
 function M.toggle_seen()
@@ -681,18 +704,15 @@ function M.setup(opts)
 	end)
 	au("BufEnter", function(ev)
 		local S = session.current
-		if not S then
+		if not S or S.loading then
 			return
 		end
 		session.attach(S, ev.buf)
-		-- cheap: notice commits made from a terminal inside nvim
+		-- Notice commits made from a terminal inside nvim without blocking navigation.
 		local now = vim.loop.now()
 		if now - last_base_check > 3000 then
 			last_base_check = now
-			local sha = session.resolve(S.root, S.base)
-			if sha and sha ~= S.sha then
-				session.check_base(S)
-			end
+			session.check_base(S, true)
 		end
 	end)
 	au({ "TextChanged", "TextChangedI" }, function(ev)
@@ -702,8 +722,7 @@ function M.setup(opts)
 		local S = session.current
 		if S and S.bufs[ev.buf] then
 			session.refresh(S, S.bufs[ev.buf])
-			session.refresh_files(S)
-			pcall(vim.cmd.redrawstatus)
+			session.check_base(S)
 		end
 	end)
 	-- hint placement depends on window width (hint_pos = "auto")

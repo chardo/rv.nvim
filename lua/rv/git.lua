@@ -30,6 +30,31 @@ function M.run(root, argv)
 	}
 end
 
+---Run git without blocking Neovim. The callback runs on the main loop.
+---@param root string|nil
+---@param argv string[]
+---@param callback fun(result: RvGitResult)
+function M.run_async(root, argv, callback)
+	local cmd = { "git" }
+	vim.list_extend(cmd, argv)
+	local done = vim.schedule_wrap(function(res)
+		callback({
+			ok = res.code == 0,
+			code = res.code,
+			stdout = res.stdout or "",
+			stderr = res.stderr or "",
+		})
+	end)
+	local ok, err = pcall(vim.system, cmd, {
+		cwd = root,
+		text = true,
+		env = { LC_ALL = "C", GIT_OPTIONAL_LOCKS = "0" },
+	}, done)
+	if not ok then
+		done({ code = -1, stderr = tostring(err) })
+	end
+end
+
 local function trimmed(res)
 	return (res.stdout:gsub("%s+$", ""))
 end

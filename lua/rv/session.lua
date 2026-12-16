@@ -38,6 +38,9 @@ M.opts = { context_lines = 3, gitsigns = true }
 ---@field files RvFile[] changed files vs base (disk state), refreshed lazily
 ---@field hashes table<string, string> path -> content hash of its current diff
 ---@field show_bodies boolean
+---@field loading boolean|nil initial file scan and buffer attachment are pending
+---@field files_generation integer|nil invalidates scans started before a synchronous refresh
+---@field refresh { again: boolean }|nil the in-flight background refresh
 
 ---@type RvSession|nil
 M.current = nil
@@ -99,9 +102,9 @@ end
 -- ---------------------------------------------------------------------------
 
 ---Synthesize RvFiles for untracked files (git diff never lists them).
-local function untracked_files(root)
+local function untracked_files(root, paths)
 	local files = {}
-	for _, path in ipairs(git.untracked(root)) do
+	for _, path in ipairs(paths) do
 		local lines, noeol, is_binary = git.read_worktree_file(root, path)
 		if is_binary then
 			table.insert(files, { new_path = path, status = "binary", additions = 0, deletions = 0, hunks = {} })
@@ -114,20 +117,26 @@ local function untracked_files(root)
 	return files
 end
 
----Recompute the changed-file list vs the base commit.
----@param S RvSession
-function M.refresh_files(S)
-	local text = git.diff(S.root, git.diff_argv(S.sha, M.opts.context_lines)) or ""
+local function file_snapshot(root, text, paths)
 	local files = diff.parse(text)
-	vim.list_extend(files, untracked_files(S.root))
+	vim.list_extend(files, untracked_files(root, paths))
 	table.sort(files, function(a, b)
 		return diff.display_path(a) < diff.display_path(b)
 	end)
-	S.files = files
-	S.hashes = {}
+	local hashes = {}
 	for _, f in ipairs(files) do
-		S.hashes[diff.display_path(f)] = diff.content_hash(f)
+		hashes[diff.display_path(f)] = diff.content_hash(f)
 	end
+	return files, hashes
+end
+
+---Recompute the changed-file list vs the base commit synchronously.
+---Used when an action, such as marking a file seen, needs current disk state.
+---@param S RvSession
+function M.refresh_files(S)
+	S.files_generation = (S.files_generation or 0) + 1
+	local text = git.diff(S.root, git.diff_argv(S.sha, M.opts.context_lines)) or ""
+	S.files, S.hashes = file_snapshot(S.root, text, git.untracked(S.root))
 end
 
 ---@param S RvSession
@@ -329,6 +338,10 @@ M.on_detach = nil ---@type fun(buf: integer)|nil
 ---@param buf integer
 ---@return RvBuf|nil
 function M.attach(S, buf)
+	-- Rename-aware base lookup needs the initial changed-file list.
+	if S.loading then
+		return nil
+	end
 	if S.bufs[buf] then
 		return S.bufs[buf]
 	end
@@ -423,8 +436,9 @@ end
 ---draft's base; the default is HEAD (all uncommitted work).
 ---@param root string
 ---@param base RvBase|nil
+---@param defer_files boolean|nil leave the initial scan to check_base (used by the picker)
 ---@return RvSession|nil
-function M.start(root, base)
+function M.start(root, base, defer_files)
 	if M.current then
 		M.stop()
 	end
@@ -447,14 +461,17 @@ function M.start(root, base)
 		files = {},
 		hashes = {},
 		show_bodies = false,
+		loading = defer_files or false,
 	}
 	for _, c in ipairs(draft and draft.comments or {}) do
 		S.comments[c.id] = c
 	end
 	M.current = S
-	M.refresh_files(S)
-	for _, buf in ipairs(vim.api.nvim_list_bufs()) do
-		M.attach(S, buf)
+	if not defer_files then
+		M.refresh_files(S)
+		for _, buf in ipairs(vim.api.nvim_list_bufs()) do
+			M.attach(S, buf)
+		end
 	end
 	sync_gitsigns(sha)
 	M.save(S)
@@ -496,20 +513,95 @@ function M.set_base(S, base)
 	return true
 end
 
----Re-resolve the base (e.g. HEAD moved after a commit); rebase buffers
----if it changed. Refreshes the changed-file list either way.
+---Refresh the base and disk file list in the background. Overlapping requests
+---share one scan plus a trailing scan when another full refresh is requested.
+---A failed scan keeps the last good snapshot and reports the failure.
 ---@param S RvSession
-function M.check_base(S)
-	local sha = M.resolve(S.root, S.base)
-	if sha and sha ~= S.sha then
-		S.sha = sha
-		M.refresh_files(S)
-		rebase_buffers(S)
-		sync_gitsigns(sha)
-	else
-		M.refresh_files(S)
+---@param only_if_changed boolean|nil only refresh files when the base moved
+function M.check_base(S, only_if_changed)
+	if M.current ~= S then
+		return
 	end
-	changed()
+	if S.refresh then
+		if not only_if_changed then
+			S.refresh.again = true
+		end
+		return
+	end
+	local refresh = { again = false }
+	S.refresh = refresh
+	local base, old_sha, generation = S.base, S.sha, S.files_generation
+	local function finish(err, retry)
+		S.refresh = nil
+		if M.current ~= S then
+			return
+		end
+		if err then
+			notify("refresh failed; keeping previous file list: " .. err, vim.log.levels.WARN)
+		end
+		if refresh.again or retry then
+			M.check_base(S)
+		end
+	end
+	local function accept(res)
+		if M.current ~= S then
+			finish()
+			return false
+		end
+		-- A base switch or a synchronous seen/status refresh supersedes this scan.
+		if S.base ~= base or S.sha ~= old_sha or S.files_generation ~= generation then
+			finish(nil, true)
+			return false
+		end
+		if not res.ok then
+			finish(res.stderr:match("[^\n]+") or "git command failed")
+			return false
+		end
+		return true
+	end
+	local argv = base.merge_base and { "merge-base", base.rev, "HEAD" }
+		or { "rev-parse", "--verify", "--quiet", base.rev .. "^{commit}" }
+	git.run_async(S.root, argv, function(resolved)
+		if not accept(resolved) then
+			return
+		end
+		local sha = vim.trim(resolved.stdout)
+		if only_if_changed and sha == old_sha and not S.loading then
+			finish()
+			return
+		end
+		git.run_async(S.root, git.diff_argv(sha, M.opts.context_lines), function(patch)
+			if not accept(patch) then
+				return
+			end
+			git.run_async(S.root, { "ls-files", "--others", "--exclude-standard" }, function(untracked)
+				if not accept(untracked) then
+					return
+				end
+				-- A write/focus event during the scan may have changed disk state.
+				if refresh.again then
+					finish()
+					return
+				end
+				local paths = vim.split(untracked.stdout:gsub("%s+$", ""), "\n", { plain = true, trimempty = true })
+				local files, hashes = file_snapshot(S.root, patch.stdout, paths)
+				S.files, S.hashes, S.sha = files, hashes, sha
+				S.refresh = nil
+				if S.loading then
+					S.loading = false
+					for _, buf in ipairs(vim.api.nvim_list_bufs()) do
+						M.attach(S, buf)
+					end
+				elseif sha ~= old_sha then
+					rebase_buffers(S)
+				end
+				if sha ~= old_sha then
+					sync_gitsigns(sha)
+				end
+				changed()
+			end)
+		end)
+	end)
 end
 
 -- ---------------------------------------------------------------------------

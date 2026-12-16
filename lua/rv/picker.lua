@@ -30,47 +30,62 @@ end
 ---@param items RvFileItem[]
 ---@param root string
 ---@param on_pick fun(item: RvFileItem)
+---@return fun(items: RvFileItem[]|nil) refresh the open picker, or close with nil
+---@return integer buf
 function M.files(items, root, on_pick)
 	local t = telescope()
 	if not t then
-		local list = {}
-		for _, it in ipairs(items) do
-			table.insert(list, {
-				display = ("%s %s"):format(it.seen and "✓" or " ", it.path),
-				hint = ("+%d −%d%s"):format(it.file.additions, it.file.deletions,
-					it.n_comments > 0 and ("  ✎%d"):format(it.n_comments) or ""),
-				value = it,
-			})
+		local function list_items(values)
+			local list = {}
+			for _, it in ipairs(values) do
+				table.insert(list, {
+					id = it.path,
+					display = ("%s %s"):format(it.seen and "✓" or " ", it.path),
+					hint = ("+%d −%d%s"):format(it.file.additions, it.file.deletions,
+						it.n_comments > 0 and ("  ✎%d"):format(it.n_comments) or ""),
+					value = it,
+				})
+			end
+			return list
 		end
-		ui.select_list({ title = ("rv — %d changed file%s"):format(#items, #items == 1 and "" or "s"),
-			items = list, on_pick = on_pick })
-		return
+		local function title(values)
+			return ("rv — %d changed file%s"):format(#values, #values == 1 and "" or "s")
+		end
+		local update, buf = ui.select_list({ title = title(items), items = list_items(items), on_pick = on_pick })
+		return function(values)
+			update(values and list_items(values), values and title(values))
+		end, buf
 	end
 
 	local displayer = t.entry_display.create({
 		separator = " ",
 		items = { { width = 1 }, { remaining = true }, { width = 14 }, { width = 4 } },
 	})
-	t.pickers.new({}, {
-		prompt_title = "rv — changed files (✓ seen)",
-		finder = t.finders.new_table({
-			results = items,
+	local entries = {}
+	local function finder(values)
+		return t.finders.new_table({
+			results = values,
 			entry_maker = function(it)
-				return {
-					value = it,
-					ordinal = it.path,
-					path = root .. "/" .. it.path,
-					display = function()
-						return displayer({
-							{ it.seen and "✓" or " ", "RvSeen" },
-							it.path,
-							{ ("+%d −%d"):format(it.file.additions, it.file.deletions), "Comment" },
-							{ it.n_comments > 0 and ("✎%d"):format(it.n_comments) or "", "RvCommentHint" },
-						})
-					end,
-				}
+				-- Telescope's "follow" strategy matches entries by identity.
+				local entry = entries[it.path] or {}
+				entries[it.path] = entry
+				entry.value, entry.ordinal, entry.path = it, it.path, root .. "/" .. it.path
+				entry.display = function()
+					local value = entry.value
+					return displayer({
+						{ value.seen and "✓" or " ", "RvSeen" },
+						value.path,
+						{ ("+%d −%d"):format(value.file.additions, value.file.deletions), "Comment" },
+						{ value.n_comments > 0 and ("✎%d"):format(value.n_comments) or "", "RvCommentHint" },
+					})
+				end
+				return entry
 			end,
-		}),
+		})
+	end
+	local picker = t.pickers.new({}, {
+		prompt_title = "rv — changed files (✓ seen)",
+		finder = finder(items),
 		sorter = t.conf.generic_sorter({}),
 		previewer = t.previewers.new_buffer_previewer({
 			title = "diff vs base",
@@ -90,7 +105,28 @@ function M.files(items, root, on_pick)
 			end)
 			return true
 		end,
-	}):find()
+	})
+	local restore_strategy
+	picker:register_completion_callback(function()
+		if restore_strategy then
+			picker.selection_strategy = restore_strategy
+			restore_strategy = nil
+		end
+	end)
+	picker:find()
+	local buf = picker.prompt_bufnr
+	return function(values)
+		if not vim.api.nvim_buf_is_valid(buf) or not vim.api.nvim_win_is_valid(picker.prompt_win) then
+			return
+		end
+		if not values then
+			t.actions.close(buf)
+			return
+		end
+		restore_strategy = restore_strategy or picker.selection_strategy
+		picker.selection_strategy = "follow"
+		picker:refresh(finder(values), { reset_prompt = false })
+	end, buf
 end
 
 ---@class RvCommentItem

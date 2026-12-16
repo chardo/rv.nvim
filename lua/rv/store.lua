@@ -1,6 +1,5 @@
 -- Draft persistence: one JSON file per repo + branch holding the base,
--- comments and seen marks. Lives under state/rv2/ so it never collides
--- with v1 drafts (state/rv/).
+-- comments and seen marks. Keeps the state/rv2/ path to preserve existing drafts.
 local M = {}
 
 M.VERSION = 2

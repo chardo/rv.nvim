@@ -116,10 +116,13 @@ end
 ---@field display string
 ---@field value any
 ---@field hint string|nil dimmed suffix
+---@field id string|nil stable identity for selection across list refreshes
 
 ---Simple selectable list float.
 ---@param opts { title: string, items: RvListItem[], footer: string|nil,
 ---  on_pick: fun(value: any), on_delete: nil|fun(value: any): boolean }
+---@return fun(items: RvListItem[]|nil, title: string|nil) update the list, or close with nil
+---@return integer buf
 function M.select_list(opts)
 	local height = math.max(3, math.min(#opts.items, 16))
 	local width = 40
@@ -186,6 +189,36 @@ function M.select_list(opts)
 			end
 		end, { buffer = buf, silent = true, desc = "rv: delete" })
 	end
+	return function(new_items, title)
+		if not vim.api.nvim_win_is_valid(win) then
+			return
+		end
+		if not new_items then
+			close_win(win)
+			return
+		end
+		local selected = current_item()
+		items = new_items
+		render()
+		local row = 1
+		width = 40
+		for i, it in ipairs(items) do
+			width = math.max(width, #it.display + (it.hint and #it.hint + 2 or 0) + 4)
+			if selected and ((it.id and it.id == selected.id) or it.value == selected.value) then
+				row = i
+			end
+		end
+		width = math.min(width, vim.o.columns - 8)
+		height = math.min(math.max(3, math.min(#items, 16)), vim.o.lines - 6)
+		vim.api.nvim_win_set_config(win, {
+			relative = "editor",
+			width = width, height = height,
+			row = math.floor((vim.o.lines - height) / 2) - 1,
+			col = math.floor((vim.o.columns - width) / 2),
+			title = " " .. (title or opts.title) .. " ",
+		})
+		vim.api.nvim_win_set_cursor(win, { row, 0 })
+	end, buf
 end
 
 -- ---------------------------------------------------------------------------
