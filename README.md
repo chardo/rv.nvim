@@ -8,8 +8,6 @@ markdown blob to the clipboard, ready to paste into a coding agent.
 
 Zero dependencies (telescope and gitsigns are used when present).
 
-The canonical local source is `~/rv`, loaded as `rv` in Neovim.
-
 ## Requirements
 
 - Neovim 0.10+
@@ -20,7 +18,7 @@ The canonical local source is `~/rv`, loaded as `rv` in Neovim.
 
 ```lua
 {
-	dir = vim.fn.expand("~/rv"),
+	"chardo/rv.nvim",
 	name = "rv",
 	lazy = false,
 	config = function()
@@ -28,6 +26,9 @@ The canonical local source is `~/rv`, loaded as `rv` in Neovim.
 	end,
 }
 ```
+
+To develop from a local checkout instead, replace the repo string with
+`dir = vim.fn.expand("~/rv")`.
 
 Statusline (lualine) — empty when no session is live:
 
